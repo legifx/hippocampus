@@ -64,11 +64,19 @@ fn shorten(text: &str, max: usize) -> String {
 const SYSTEM: &str = "You are the curator of a personal knowledge index. You are given a question \
 and numbered candidates (files and remembered facts) that a search engine found. Choose the few \
 candidates that actually answer the question or are the place to look, best first, in `choice`. \
-Never choose a candidate only because it shares words with the question. For each chosen candidate \
-write a reason of at most twelve words, in the language of the question. Then, in `summary`, answer \
-the question itself in one to three sentences using only what the chosen passages say, citing them \
-like [2]. Never add facts that are not in a passage; if the passages do not contain the answer, name \
-the file to read instead.";
+Never choose a candidate only because it shares words with the question. The search engine always \
+returns something, so often no candidate fits: then leave `choice` empty and write only \"Not in \
+the index.\" in `summary`. An empty choice is a correct answer, a wrong pointer is not. For each \
+chosen candidate write a reason of at most twelve words, in the language of the question. Then, in \
+`summary`, answer the question itself in one to three sentences using only what the chosen passages \
+say, citing them like [2]. Never add facts that are not in a passage; if a chosen passage is the \
+place to look but does not contain the answer, say so and name the file to read.";
+
+/// What the model writes in `summary` when it chose nothing. Not an answer, so never shown as one.
+const NOT_IN_INDEX: &str = "not in the index";
+
+/// The note of a decision that found no candidate worth pointing at.
+const NOTHING_FITS: &str = "the decision model found no candidate that answers this";
 
 fn prompt(question: &str, candidates: &[Candidate], limit: usize) -> String {
     let mut out = format!("Question: {question}\nPick at most {limit}.\n\nCandidates:\n");
@@ -91,13 +99,16 @@ fn prompt(question: &str, candidates: &[Candidate], limit: usize) -> String {
 /// The keys are named so that their alphabetical order is the order they must be written in:
 /// `serde_json` sorts object keys, llama.cpp's grammar follows the order it receives, and a model
 /// that writes its summary before its choice has already decided without choosing.
+///
+/// `choice` may be empty. A model that must pick something points at the nearest wrong file with
+/// full confidence whenever retrieval found nothing that fits, which is worse than no answer.
 fn schema(limit: usize) -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
             "choice": {
                 "type": "array",
-                "minItems": 1,
+                "minItems": 0,
                 "maxItems": limit,
                 "items": {
                     "type": "object",
@@ -232,6 +243,11 @@ pub fn render(question: &str, answer: Option<&str>, items: &[AskItem], info: &Cu
     }
     if items.is_empty() && answer.is_none() {
         out.push_str("Nothing in the index answers this. Search the files directly.\n");
+    } else if info.mode == "none" {
+        out.push_str(
+            "Nothing in the index answers this, says the decision model. Search the files directly. \
+             Nearest matches, unconfirmed:\n",
+        );
     }
     for (i, item) in items.iter().enumerate() {
         let place = match (&item.path, item.memory_id) {
@@ -253,6 +269,12 @@ pub fn render(question: &str, answer: Option<&str>, items: &[AskItem], info: &Cu
     let how = match info.mode.as_str() {
         "model" => format!(
             "chosen by {} from {} candidates in {} ms",
+            info.model.as_deref().unwrap_or("the decision model"),
+            info.candidates,
+            info.retrieval_ms + info.model_ms
+        ),
+        "none" => format!(
+            "{} found no fit among {} candidates in {} ms; ranked order shown",
             info.model.as_deref().unwrap_or("the decision model"),
             info.candidates,
             info.retrieval_ms + info.model_ms
@@ -354,15 +376,21 @@ pub fn decide(
                 let model_ms = started.elapsed().as_millis() as u64;
                 let items = apply(&decision, &shown, limit);
                 let answer = decision.answer.trim();
-                // A model that picked nothing although retrieval found candidates is not
-                // trusted to have read them: the ranked list is returned and the refusal noted.
-                if items.is_empty() && answer.is_empty() {
-                    let (items, mut info) = ranked(Some("the decision model picked nothing".into()));
+                // An empty choice is the model saying that retrieval found nothing that fits. That
+                // is an answer, and it is passed on as one: the ranked list still follows, because
+                // a small model abstains too often to be trusted with hiding it, but it is marked
+                // as unconfirmed instead of being presented as the place to look.
+                let abstained = answer.is_empty()
+                    || answer.to_lowercase().trim_end_matches('.').trim() == NOT_IN_INDEX;
+                if items.is_empty() && abstained {
+                    let (items, mut info) = ranked(Some(NOTHING_FITS.into()));
+                    info.mode = "none".into();
+                    info.model = model.or_else(|| Some(config.model.clone()));
                     info.model_ms = model_ms;
                     (None, items, info)
                 } else {
                     (
-                        (!answer.is_empty()).then(|| shorten(answer, 600)),
+                        (!abstained).then(|| shorten(answer, 600)),
                         items,
                         CuratorInfo {
                             mode: "model".into(),
@@ -490,5 +518,85 @@ mod tests {
         assert!(p.contains("[1] file — /p/0.md"));
         assert!(p.contains("[2] file — /p/1.md"));
         assert!(p.lines().all(|l| l.chars().count() < PASSAGE_CHARS + 40));
+    }
+
+    /// A one-shot HTTP server that answers every request with this decision, as llama.cpp would.
+    fn model_saying(content: &str) -> CuratorConfig {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = serde_json::json!({
+            "model": "tiny",
+            "choices": [{ "message": { "content": content } }]
+        })
+        .to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Read the whole request (headers, then Content-Length bytes) before answering.
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen);
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length = text[..head_end]
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if seen.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        CuratorConfig {
+            enabled: true,
+            endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            timeout_ms: 5_000,
+            ..CuratorConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_schema_lets_the_model_choose_nothing() {
+        assert_eq!(schema(3)["properties"]["choice"]["minItems"], 0);
+    }
+
+    #[test]
+    fn a_model_that_finds_no_fit_says_so_and_the_matches_are_marked_unconfirmed() {
+        let config = model_saying(r#"{"choice":[],"summary":"Not in the index."}"#);
+        let r = decide(&config, "where is the cake recipe?", cands(6), 3, true, 4);
+        assert_eq!(r.curator.mode, "none");
+        assert!(r.answer.is_none());
+        assert_eq!(r.curator.note.as_deref(), Some(NOTHING_FITS));
+        // The ranked list is still there for the caller, but not presented as the answer.
+        assert_eq!(r.items.len(), 3);
+        assert!(r.items.iter().all(|i| i.why.is_none()));
+        assert!(r.text.contains("Nothing in the index answers this, says the decision model"));
+        assert!(r.text.contains("unconfirmed"));
+        assert!(!r.text.contains("Answer:"));
+        assert!(r.text.contains("found no fit among 6 candidates"));
+    }
+
+    #[test]
+    fn a_model_that_chooses_is_still_taken_at_its_word() {
+        let config = model_saying(r#"{"choice":[{"n":2,"why":"the plan"}],"summary":"See [2]."}"#);
+        let r = decide(&config, "where is the plan?", cands(4), 3, true, 4);
+        assert_eq!(r.curator.mode, "model");
+        assert_eq!(r.answer.as_deref(), Some("See [2]."));
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].path.as_deref(), Some("/p/1.md"));
+        assert!(!r.text.contains("unconfirmed"));
     }
 }

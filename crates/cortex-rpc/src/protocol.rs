@@ -1318,7 +1318,8 @@ pub struct AskItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CuratorInfo {
-    /// `model` when the decision model chose, `ranked` when retrieval order stands.
+    /// `model` when the decision model chose, `none` when it found no candidate that answers (the
+    /// ranked list follows, unconfirmed), `ranked` when retrieval order stands.
     pub mode: String,
     pub model: Option<String>,
     /// Why the model was not used, when it was not.

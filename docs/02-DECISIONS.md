@@ -3864,3 +3864,45 @@ in 25 minutes the `embeddings` table grew by four rows. Two defects, one feeding
 Not changed here: whether a file with NUL bytes past the classifier's sniff window should be
 extracted at all. With (1) its chunks embed like any others; skipping it is a classification
 question for another day.
+
+### D132 — The curator may choose nothing, and says so
+
+**Status:** ACCEPTED · 2026-11-20 · amends D120
+
+D120's schema demanded at least one choice (`minItems: 1`), and its prompt ended "if the passages
+do not contain the answer, name the file to read instead". Together they left the model no way to
+say that retrieval had found nothing that fits, so it pointed at the nearest wrong file and wrote
+a confident sentence about it — asked where a script lives that the index does not hold, it answered with
+three files of an unrelated project. The pattern is a known one: a model given only "yes" and "no" treats "not
+supported by what I was shown" as an answer, and a third option removes the error
+(*A Society of AI Scientists*, alphaXiv 2026-11-19, §4.5).
+
+Now `choice` may be empty and the prompt says that an empty choice is a correct answer. An empty
+choice with no summary (or the literal "Not in the index.") is passed on as what it is: mode
+`none`, no `Answer:` line, and the text opens with "Nothing in the index answers this, says the
+decision model". The ranked list still follows, marked "unconfirmed" — a 4B model abstains too
+often to be trusted with hiding it, and an agent can still open the first path if it knows better.
+
+**Measured** on the live index, 30 questions (18 about real files, 12 about things that cannot be
+here), ten candidates each, same model (qwen3-4b-q4km), temperature 0. A question counts as
+answerable when the expected file is among the ten candidates:
+
+| | old prompt, `minItems: 1` | new prompt, `minItems: 0` |
+|---|---|---|
+| nothing fits (24): model chooses nothing | 1 | 16 |
+| expected file shown (6): model picks it | 5 | 4 |
+
+The 24 include 12 questions about real projects whose file retrieval did not surface. Of the eight
+where the model still chose, two pointed at a related document of the right project (a fair
+answer) and six were wrong pointers, so the error is reduced, not gone. The one lost hit picked a
+different file of the right directory. Six answerable questions is too few to call the recall unchanged; it is not visibly
+worse. The larger finding is beside the point of this decision: **retrieval put the expected file
+among ten candidates for only 6 of 18 real questions.**
+
+Tests: `the_schema_lets_the_model_choose_nothing`,
+`a_model_that_finds_no_fit_says_so_and_the_matches_are_marked_unconfirmed`,
+`a_model_that_chooses_is_still_taken_at_its_word` (curator.rs, against a one-shot local HTTP server).
+
+**Revisit if:** agents report through `brain_outcome` that the unconfirmed list is noise more
+often than help — then drop it and return nothing.
+

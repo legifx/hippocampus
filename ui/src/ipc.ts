@@ -1237,7 +1237,7 @@ export interface AskResult {
   answer: string | null;
   items: AskItem[];
   curator: {
-    mode: "model" | "ranked" | string;
+    mode: "model" | "none" | "ranked" | string;
     model: string | null;
     note: string | null;
     candidates: number;
