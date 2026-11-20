@@ -1178,8 +1178,9 @@ changed, what was learned, what the next agent needs to know.
 in any case, so a question retrieval had nothing for got a confident wrong pointer. `choice` may be
 empty now; an empty choice comes back as mode `none` with the ranked list marked unconfirmed.
 Measured on 30 live questions: abstentions where nothing fits 1/24 → 16/24, hits where the file was
-shown 5/6 → 4/6. **Not installed yet** — the running daemon is the old binary until
-`scripts/install-user.sh` is run. Open and larger than this change: retrieval surfaced the expected
+shown 5/6 → 4/6. Installed the same day; note that `scripts/install-user.sh` replaces the binaries
+but does not restart a running daemon — `systemctl --user restart hippocampus-cortexd.service`
+is a separate step. Open and larger than this change: retrieval surfaced the expected
 file among ten candidates for only 6 of 18 questions about real project files.
 
 ### 2026-11-02 — The embedder spent eight times its share, and nobody told it the owner was there (D129, D130, D131)
