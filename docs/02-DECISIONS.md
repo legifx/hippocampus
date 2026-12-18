@@ -3906,3 +3906,43 @@ Tests: `the_schema_lets_the_model_choose_nothing`,
 **Revisit if:** agents report through `brain_outcome` that the unconfirmed list is noise more
 often than help — then drop it and return nothing.
 
+
+### D133 — A backup measures the disk first, and a failed one takes its partial file with it
+
+**Status:** ACCEPTED · 2026-12-18 · amends the backup half of D121
+
+A full backup is `VACUUM INTO` a `.partial` file that is renamed into place when it is complete.
+Two things were missing. Nothing checked whether the disk could hold the copy, and nothing removed
+the partial file when the write failed: the only cleanup was `remove_file` of the same name at the
+start of the next backup, and that name carries a timestamp, so it never comes again. On a disk
+that was nearly full, the daily full backup (about 7 GB) wrote until the disk had nothing left,
+failed, and left 6 GB behind; a partial file from an earlier failure had been sitting beside it for
+nine days. While the disk was full, every other program writing to it failed too.
+
+Now, in `Store::backup`:
+
+1. **Sweep.** Partial files of the store's own backups (`.cortex-*.db.partial` and their journals)
+   that nothing has written to for an hour are removed first. A running full backup writes
+   continuously, so a younger file may belong to one and is left alone; the store hands out a pool
+   of connections, and a second process may be backing up the same directory.
+2. **Measure.** A full backup needs the database's pages in use (`page_count − freelist_count`,
+   which is what `VACUUM INTO` copies); a light one is taken to need the size of the last light
+   backup. It must fit with a reserve left over: 1 GiB or 1 % of the volume, whichever is more.
+   Otherwise it fails with `StoreError::NoSpace` before writing anything, and names the numbers.
+   A disk that cannot be measured does not stop a backup.
+3. **Clean up.** Any failure after the partial file exists (the copy, the permissions, the rename)
+   removes it and the `-journal`, `-wal` and `-shm` files SQLite may have opened beside it.
+
+The `statvfs` declaration moved from `cortex-agent/src/places.rs` to `cortex-store/src/disk.rs`, so
+that the places view and the backup share one. Older backups are still pruned after the new one is
+written, not before: deleting a good backup to make room for one that may fail is the wrong trade.
+So a full backup needs room for one copy more than `keep` at its peak.
+
+Tests (backup.rs): `a_backup_the_disk_cannot_hold_is_refused_before_it_writes`,
+`a_backup_with_room_beyond_the_reserve_is_taken`, `the_reserve_is_a_gibibyte_or_a_hundredth_of_the_volume`,
+`a_full_estimate_leaves_out_the_free_pages`, `a_backup_that_fails_after_writing_leaves_no_partial_file`,
+`partial_files_of_killed_backups_are_swept_and_young_ones_left`.
+
+**Revisit if:** the estimate for a full backup turns out to be too low in practice (it ignores the
+target's rollback journal, which `VACUUM INTO` keeps small), or the 1 % reserve refuses backups on
+disks that are large and deliberately kept full.

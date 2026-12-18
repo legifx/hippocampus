@@ -262,7 +262,11 @@ Queries stay in milliseconds; only bulk re-embedding is slower.
 `hippocampus-backup-full.timer` a full one daily; `cortex backup [--full]` by hand. They live in
 `~/.local/state/hippocampus/backups/`. To restore a full backup: stop the daemon, copy the file
 over `cortex.db` (remove `cortex.db-wal`/`-shm`), start it. A light backup holds the episode log;
-restoring it means a rebuild from the files.
+restoring it means a rebuild from the files. A full backup needs free space for the database
+without its free pages, plus a reserve of 1 GiB or 1 % of the disk; without it, the backup is
+refused with "not enough disk space" before it writes anything (D133). Older backups are pruned
+only after a new one is written, so at its peak a full backup needs room for one copy more than
+it keeps.
 
 **Opening the window on a section:** `hippocampus --files`, `hippocampus --brain` (and
 `--overview`). Bound to a key, pressing it again while that section shows puts the window away.

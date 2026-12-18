@@ -22,6 +22,18 @@ pub enum StoreError {
 
     #[error("could not serialise value: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// A backup that would not fit, refused before it wrote a byte (D133).
+    #[error(
+        "not enough disk space for a {kind} backup: it needs about {needed_mib} MiB and must leave \
+         {reserve_mib} MiB free, but {free_mib} MiB are available. Free space or lower `keep`."
+    )]
+    NoSpace {
+        kind: &'static str,
+        needed_mib: u64,
+        reserve_mib: u64,
+        free_mib: u64,
+    },
 }
 
 impl StoreError {

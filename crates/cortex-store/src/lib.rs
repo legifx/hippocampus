@@ -12,6 +12,7 @@
 pub mod agent;
 pub mod backup;
 pub mod chunks;
+pub mod disk;
 pub mod embeddings;
 pub mod graph;
 pub mod memories;
