@@ -3996,3 +3996,36 @@ Tests (context.rs): `preferences_may_not_crowd_out_what_matches_the_task` (fails
 
 **Revisit if:** agents report the loss of a standing rule, or a person rather than a model scores a
 sample and disagrees. The scores are one model's judgement.
+
+### D135 — `brain.ask` keeps one place for the best memory something vouches for
+
+**Status:** ACCEPTED · 2026-12-23 · adds to D120 and D134
+
+After D134 the wanted memory was among the answers for 37 of 40 questions, and in 35 of those it was
+the first memory shown. The three misses held five files and no memory at all. A memory can be lost
+before the answer in three ways: it is not among the first four of the pack, it scores below the
+third-best document (D120), or files outrank it. This decision addresses the last two.
+
+1. A memory is **vouched for** when it clears D120's bar, or when the lexical and the semantic arm
+   both have it among their first five (`Ranked::agreed`). Two arms that work differently and agree
+   are evidence the cross-encoder's score alone does not outweigh. Without the cross-encoder only
+   the agreement counts.
+2. The best vouched memory, by the cross-encoder's score or else by retrieval, stays in the list
+   even below the bar. Every other memory passes the same filter as before.
+3. If the first `limit` results hold no memory, that one moves to place `limit`. If they hold one,
+   the order is not touched. It is one place, never more, and none when `limit` is below three.
+
+The bonuses, `K` and the number of candidates are unchanged. The five was set beforehand, not fitted
+to the three misses.
+
+The cost: an answer of files only can lose its last file to a memory. The 40 questions cannot show
+that, because every one of them asks for a memory.
+
+**Not measured yet.** Expected on the same 40 questions: 38 to 40, and no question lost.
+
+Tests (ask.rs): `an_agreed_memory_keeps_one_place_when_files_would_fill_the_answer`,
+`a_memory_nobody_vouches_for_does_not_get_the_place`,
+`a_memory_already_in_the_answer_changes_nothing`, `only_one_place_is_reserved`,
+`a_limit_below_three_reserves_nothing`.
+
+**Revisit if:** the 40 questions do not improve, or D120's twelve file questions lose a hit.

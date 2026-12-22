@@ -1821,6 +1821,7 @@ async fn dispatch_inner(
                 }
                 ranked.push(crate::ask::Ranked {
                     in_named_zone: in_named(&path),
+                    agreed: false,
                     retrieval: position,
                     candidate: crate::curator::Candidate {
                         kind: "file",
@@ -1844,7 +1845,12 @@ async fn dispatch_inner(
                 .into_iter()
                 .enumerate()
             {
-                ranked.push(crate::ask::Ranked { candidate: doc, retrieval: i, in_named_zone: true });
+                ranked.push(crate::ask::Ranked {
+                    candidate: doc,
+                    retrieval: i,
+                    in_named_zone: true,
+                    agreed: false,
+                });
             }
             // What is *known* about the question: the memory arm of a context pack, without
             // files — the files come from the search below, which reads their content.
@@ -1906,28 +1912,29 @@ async fn dispatch_inner(
                 },
                 &pack_id(now, &ctx.actor, &question),
             );
-            let mut candidates: Vec<crate::curator::Candidate> = pack
-                .items
-                .iter()
-                .filter(|i| i.kind.is_some())
-                .take(4)
-                .map(|i| crate::curator::Candidate {
-                    kind: "memory",
-                    path: i.path.as_ref().map(|p| p.display().to_string()),
-                    memory_id: Some(i.node_id),
-                    title: i.text.chars().take(60).collect(),
-                    snippet: Some(i.text.clone()),
-                    zone: None,
-                })
-                .collect();
-
-            for (i, memory) in candidates.into_iter().enumerate() {
-                ranked.push(crate::ask::Ranked { candidate: memory, retrieval: 4 + i, in_named_zone: false });
+            for (i, item) in pack.items.iter().filter(|i| i.kind.is_some()).take(4).enumerate() {
+                ranked.push(crate::ask::Ranked {
+                    candidate: crate::curator::Candidate {
+                        kind: "memory",
+                        path: item.path.as_ref().map(|p| p.display().to_string()),
+                        memory_id: Some(item.node_id),
+                        title: item.text.chars().take(60).collect(),
+                        snippet: Some(item.text.clone()),
+                        zone: None,
+                    },
+                    retrieval: 4 + i,
+                    in_named_zone: false,
+                    agreed: crate::ask::both_arms_agree(
+                        item.basis.lexical_rank,
+                        item.basis.semantic_rank,
+                    ),
+                });
             }
             let candidates = crate::ask::order(
                 &question,
                 ranked,
                 daemon.semantics.reranker().as_deref(),
+                limit,
             );
             let retrieval_ms = started.elapsed().as_millis() as u64;
 

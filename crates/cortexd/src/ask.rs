@@ -19,6 +19,10 @@
 //!    retrieval rank, the cross-encoder's rank over the same passages, and a small bonus for
 //!    documentation and for the named project. A memory must also score at least like the third
 //!    best document, because the memory arm always returns its nearest neighbours, related or not.
+//!
+//! One place in the answer is kept for a memory (D135): when files would fill all of it, the best
+//! memory something vouches for takes the last place. Something vouches for it when it clears the
+//! bar above, or when both search arms found it among their first five.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -192,19 +196,36 @@ pub fn project_candidates(
     out
 }
 
+/// How far down each arm's list a memory may stand and still count as found by both.
+const AGREED_WITHIN: u32 = 5;
+/// Below this many results, a kept place would take too much of the answer.
+const MIN_LIMIT_FOR_A_PLACE: usize = 3;
+
+/// Whether both search arms found a memory among their first five. Ranks count from one.
+pub fn both_arms_agree(lexical_rank: Option<u32>, semantic_rank: Option<u32>) -> bool {
+    [lexical_rank, semantic_rank].iter().all(|rank| rank.is_some_and(|r| r <= AGREED_WITHIN))
+}
+
 /// A candidate with what the final order is computed from.
 pub struct Ranked {
     pub candidate: Candidate,
     /// Position in the order retrieval produced; project documents count as retrieved first.
     pub retrieval: usize,
     pub in_named_zone: bool,
+    /// Both search arms found this memory among their first five. Always false for files and
+    /// project documents.
+    pub agreed: bool,
 }
 
 /// The fused order. `k` damps the reciprocal ranks so that the first few places do not dominate.
+///
+/// `limit` is how many results the answer will hold. If none of the first `limit` is a memory, the
+/// best one that is vouched for moves to the last of those places; otherwise the order stands.
 pub fn order(
     question: &str,
     ranked: Vec<Ranked>,
     reranker: Option<&dyn cortex_embed::Reranker>,
+    limit: usize,
 ) -> Vec<Candidate> {
     const K: f32 = 8.0;
     let bonus = |r: &Ranked| -> f32 {
@@ -240,7 +261,9 @@ pub fn order(
         Some(scores)
     });
 
-    let mut fused: Vec<(f32, Ranked)> = match &scores {
+    // The memory the kept place would go to, as an index into `ranked`.
+    let vouched: Option<usize>;
+    let mut fused: Vec<(f32, usize, Ranked)> = match &scores {
         Some(scores) => {
             let mut by_score: Vec<usize> = (0..ranked.len()).collect();
             by_score.sort_by(|a, b| scores[*b].partial_cmp(&scores[*a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -257,28 +280,47 @@ pub fn order(
                 .collect();
             file_scores.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
             let bar = file_scores.get(2).copied().unwrap_or(0.0).max(0.0);
+            vouched = by_score.iter().copied().find(|&i| {
+                ranked[i].candidate.kind == "memory" && (scores[i] >= bar || ranked[i].agreed)
+            });
             ranked
                 .into_iter()
                 .enumerate()
-                .filter(|(i, r)| r.candidate.kind != "memory" || scores[*i] >= bar)
+                .filter(|(i, r)| r.candidate.kind != "memory" || scores[*i] >= bar || vouched == Some(*i))
                 .map(|(i, r)| {
                     let s = 1.0 / (K + r.retrieval as f32) + 1.0 / (K + rerank_rank[i] as f32) + bonus(&r);
-                    (s, r)
+                    (s, i, r)
                 })
                 .collect()
         }
-        None => ranked
-            .into_iter()
-            .map(|r| {
-                // Without the cross-encoder nothing can say a memory is relevant; it goes behind
-                // the two best documents, visible to the decision model and not in front of it.
-                let retrieval = if r.candidate.kind == "memory" { r.retrieval.max(2) } else { r.retrieval };
-                (1.0 / (K + retrieval as f32) + bonus(&r), r)
-            })
-            .collect(),
+        None => {
+            vouched = (0..ranked.len())
+                .filter(|&i| ranked[i].candidate.kind == "memory" && ranked[i].agreed)
+                .min_by_key(|&i| ranked[i].retrieval);
+            ranked
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    // Without the cross-encoder nothing can say a memory is relevant; it goes behind
+                    // the two best documents, visible to the decision model and not in front of it.
+                    let retrieval = if r.candidate.kind == "memory" { r.retrieval.max(2) } else { r.retrieval };
+                    (1.0 / (K + retrieval as f32) + bonus(&r), i, r)
+                })
+                .collect()
+        }
     };
     fused.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    fused.into_iter().map(|(_, r)| r.candidate).collect()
+
+    if limit >= MIN_LIMIT_FOR_A_PLACE
+        && !fused.iter().take(limit).any(|(_, _, r)| r.candidate.kind == "memory")
+    {
+        // No memory among the first `limit`, so the vouched one stands behind them.
+        if let Some(from) = fused.iter().position(|(_, i, _)| vouched == Some(*i)) {
+            let kept = fused.remove(from);
+            fused.insert(limit - 1, kept);
+        }
+    }
+    fused.into_iter().map(|(_, _, r)| r.candidate).collect()
 }
 
 #[cfg(test)]
@@ -335,11 +377,109 @@ mod tests {
     #[test]
     fn without_a_cross_encoder_the_named_project_and_docs_come_first_and_memories_wait() {
         let ranked = vec![
-            Ranked { candidate: cand("memory", "/m"), retrieval: 0, in_named_zone: false },
-            Ranked { candidate: cand("file", "/x/a.py"), retrieval: 0, in_named_zone: false },
-            Ranked { candidate: cand("file", "/takt/docs/02.md"), retrieval: 1, in_named_zone: true },
+            Ranked { candidate: cand("memory", "/m"), retrieval: 0, in_named_zone: false, agreed: false },
+            Ranked { candidate: cand("file", "/x/a.py"), retrieval: 0, in_named_zone: false, agreed: false },
+            Ranked { candidate: cand("file", "/takt/docs/02.md"), retrieval: 1, in_named_zone: true, agreed: false },
         ];
-        let out: Vec<_> = order("q", ranked, None).into_iter().map(|c| c.path.unwrap()).collect();
-        assert_eq!(out, vec!["/takt/docs/02.md", "/x/a.py", "/m"]);
+        assert_eq!(paths(ranked, None, 5), ["/takt/docs/02.md", "/x/a.py", "/m"]);
+    }
+
+    /// Scores each passage by the number its candidate was given as a snippet.
+    struct FixedScores;
+
+    impl cortex_embed::Reranker for FixedScores {
+        fn model(&self) -> cortex_embed::ModelId {
+            cortex_embed::ModelId { id: "fixed".into(), version: "1".into(), dim: 0 }
+        }
+        fn score(&self, _query: &str, passages: &[&str]) -> cortex_embed::Result<Vec<f32>> {
+            Ok(passages.iter().map(|p| p.rsplit(' ').next().unwrap().parse().unwrap()).collect())
+        }
+        fn backend(&self) -> String {
+            "test".into()
+        }
+    }
+
+    fn scored(kind: &'static str, path: &str, retrieval: usize, score: f32, agreed: bool) -> Ranked {
+        let mut candidate = cand(kind, path);
+        candidate.snippet = Some(score.to_string());
+        Ranked { candidate, retrieval, in_named_zone: false, agreed }
+    }
+
+    /// Six files, best first, scoring 9 down to 4, so the bar for a memory is 7 — and `memories`.
+    fn six_files_and(memories: Vec<Ranked>) -> Vec<Ranked> {
+        let mut ranked: Vec<Ranked> =
+            (0..6).map(|i| scored("file", &format!("/f{i}"), i, 9.0 - i as f32, false)).collect();
+        ranked.extend(memories);
+        ranked
+    }
+
+    fn paths(ranked: Vec<Ranked>, reranker: Option<&dyn cortex_embed::Reranker>, limit: usize) -> Vec<String> {
+        order("q", ranked, reranker, limit).into_iter().map(|c| c.path.unwrap()).collect()
+    }
+
+    #[test]
+    fn both_arms_must_have_found_it_among_their_first_five() {
+        assert!(both_arms_agree(Some(1), Some(5)));
+        assert!(!both_arms_agree(Some(6), Some(1)));
+        assert!(!both_arms_agree(Some(1), Some(6)));
+        assert!(!both_arms_agree(Some(1), None));
+        assert!(!both_arms_agree(None, Some(1)));
+    }
+
+    #[test]
+    fn an_agreed_memory_keeps_one_place_when_files_would_fill_the_answer() {
+        let ranked = || six_files_and(vec![scored("memory", "/m", 7, 1.0, true)]);
+        let expected = ["/f0", "/f1", "/f2", "/f3", "/m", "/f4", "/f5"];
+        assert_eq!(paths(ranked(), Some(&FixedScores), 5), expected);
+        assert_eq!(paths(ranked(), None, 5), expected);
+    }
+
+    #[test]
+    fn a_memory_nobody_vouches_for_does_not_get_the_place() {
+        let ranked = || six_files_and(vec![scored("memory", "/m", 7, 1.0, false)]);
+        assert_eq!(paths(ranked(), Some(&FixedScores), 5), ["/f0", "/f1", "/f2", "/f3", "/f4", "/f5"]);
+        // Without scores nothing filters it out, but it stays where it ranked: behind the answer.
+        assert_eq!(paths(ranked(), None, 5), ["/f0", "/f1", "/f2", "/f3", "/f4", "/f5", "/m"]);
+    }
+
+    #[test]
+    fn a_memory_already_in_the_answer_changes_nothing() {
+        let ranked = |agreed| {
+            six_files_and(vec![
+                scored("memory", "/m", 4, 8.5, agreed),
+                scored("memory", "/weak", 5, 1.0, agreed),
+            ])
+        };
+        let expected = ["/f0", "/f1", "/m", "/f2", "/f3", "/f4", "/f5"];
+        assert_eq!(paths(ranked(false), Some(&FixedScores), 5), expected);
+        assert_eq!(paths(ranked(true), Some(&FixedScores), 5), expected);
+    }
+
+    #[test]
+    fn only_one_place_is_reserved() {
+        let ranked = || {
+            six_files_and(vec![
+                scored("memory", "/later", 8, 2.0, true),
+                scored("memory", "/earlier", 7, 1.0, true),
+            ])
+        };
+        // The better one by score; the other does not clear the bar and is dropped as before.
+        assert_eq!(
+            paths(ranked(), Some(&FixedScores), 5),
+            ["/f0", "/f1", "/f2", "/f3", "/later", "/f4", "/f5"]
+        );
+        // Without scores, the one retrieval put first; the other stays behind the answer.
+        assert_eq!(
+            paths(ranked(), None, 5),
+            ["/f0", "/f1", "/f2", "/f3", "/earlier", "/f4", "/f5", "/later"]
+        );
+    }
+
+    #[test]
+    fn a_limit_below_three_reserves_nothing() {
+        let ranked = || six_files_and(vec![scored("memory", "/m", 7, 1.0, true)]);
+        assert_eq!(paths(ranked(), Some(&FixedScores), 2)[..2], ["/f0", "/f1"]);
+        assert_eq!(paths(ranked(), None, 2)[..2], ["/f0", "/f1"]);
+        assert_eq!(paths(ranked(), Some(&FixedScores), 3)[..3], ["/f0", "/f1", "/m"]);
     }
 }
