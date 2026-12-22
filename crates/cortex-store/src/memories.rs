@@ -322,6 +322,34 @@ impl Store {
             .optional()?)
     }
 
+    /// The project ids that memories still in force are filed under and no zone carries any more,
+    /// ascending.
+    ///
+    /// `prune_zones` deletes the zone and leaves `project:<id>` standing in `memories.scope`, so
+    /// no reader can be given that id again and the memory is unreachable (D136).
+    pub fn orphaned_project_zones(&self) -> Result<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT scope FROM memories
+             WHERE superseded_by IS NULL
+               AND scope GLOB 'project:*'
+               AND scope NOT IN (SELECT 'project:' || id FROM zones)",
+        )?;
+        let scopes = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut ids: Vec<i64> = scopes
+            .iter()
+            .filter_map(|scope| match MemoryScope::parse(scope) {
+                Some(MemoryScope::Project(id)) => Some(id),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
     /// List memories. The scope filter is the caller's, and it is not optional for an agent.
     pub fn list_memories(&self, filter: &MemoryFilter) -> Result<Vec<Memory>> {
         let conn = self.conn();
@@ -1680,6 +1708,48 @@ mod tests {
             store.memory_for_chunk(written.chunk_id).unwrap(),
             Some(written.node_id)
         );
+    }
+
+    fn zone(store: &Store, root: &str) -> i64 {
+        store
+            .upsert_zone(&cortex_core::zones::Zone {
+                id: None,
+                root_path: PathBuf::from(root),
+                name: root.to_string(),
+                color_hue: 0,
+                icon: None,
+                user_override: false,
+            })
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn a_memory_whose_zone_was_pruned_is_reported_as_orphaned() {
+        let store = store();
+        let first = zone(&store, "/home/user/Projects/one");
+        let second = zone(&store, "/home/user/Projects/two");
+        let replaced = zone(&store, "/home/user/Projects/three");
+        remember(&store, MemoryScope::Project(second), MemoryKind::Fact, "two builds with make");
+        remember(&store, MemoryScope::Project(first), MemoryKind::Fact, "one builds with cargo");
+        remember(&store, MemoryScope::Project(first), MemoryKind::Fact, "one is tested nightly");
+        // Superseded, and the only memory of its project: nothing in force is lost there.
+        let old = remember(&store, MemoryScope::Project(replaced), MemoryKind::Fact, "three is slow");
+        let new = remember(&store, MemoryScope::Global, MemoryKind::Fact, "three is fast");
+        store.supersede_memory(old, new, &agent("a"), 150).unwrap();
+        remember(&store, MemoryScope::Agent("a".into()), MemoryKind::Fact, "a private note");
+
+        store.prune_zones(&[]).unwrap();
+
+        assert_eq!(store.orphaned_project_zones().unwrap(), vec![first, second]);
+    }
+
+    #[test]
+    fn a_memory_whose_zone_exists_is_not_orphaned() {
+        let store = store();
+        let id = zone(&store, "/home/user/Projects/one");
+        remember(&store, MemoryScope::Project(id), MemoryKind::Fact, "one builds with cargo");
+        assert!(store.orphaned_project_zones().unwrap().is_empty());
     }
 
     /// A context pack's record is bookkeeping and the consolidation pass takes out the old ones.

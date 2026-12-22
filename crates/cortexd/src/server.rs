@@ -1717,6 +1717,7 @@ async fn dispatch_inner(
                     kinds: &kinds,
                     include_files: params.include_files.unwrap_or(true),
                     include_history: params.include_history.unwrap_or(false),
+                    include_orphaned: true,
                     now,
                     candidates: cortex_query::context::DEFAULT_CANDIDATES,
                     mmr_lambda: cortex_query::context::DEFAULT_LAMBDA,
@@ -1899,6 +1900,10 @@ async fn dispatch_inner(
                     kinds: &[],
                     include_files: false,
                     include_history: false,
+                    // The 40 test questions for brain.ask are about global memories only and
+                    // could not show a gain here. brain.ask follows once there are questions
+                    // about project memories (D136).
+                    include_orphaned: false,
                     now,
                     candidates: cortex_query::context::DEFAULT_CANDIDATES,
                     mmr_lambda: cortex_query::context::DEFAULT_LAMBDA,

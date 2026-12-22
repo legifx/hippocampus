@@ -85,6 +85,8 @@ pub struct ContextParams<'a> {
     /// Include memories that have been superseded. Off by default, and the whole point of
     /// supersession.
     pub include_history: bool,
+    /// Let the search reach memories of projects whose zone no longer exists (D136).
+    pub include_orphaned: bool,
     pub now: i64,
     pub candidates: usize,
     pub mmr_lambda: f64,
@@ -114,6 +116,7 @@ impl<'a> ContextParams<'a> {
             kinds: &[],
             include_files: true,
             include_history: false,
+            include_orphaned: true,
             now,
             candidates: DEFAULT_CANDIDATES,
             mmr_lambda: DEFAULT_LAMBDA,
@@ -170,7 +173,7 @@ pub fn build(params: ContextParams<'_>, pack_id: &str) -> ContextPack {
 
     // Retrieval runs first although its results are placed third: how well a preference matches
     // the task is what decides which preferences get the room they are allowed.
-    let (candidates, arm_note) = memory_candidates(&params, &visible);
+    let (candidates, arm_note) = memory_candidates(&params, &search_reader(&params));
     let relevance: HashMap<i64, usize> = candidates
         .iter()
         .enumerate()
@@ -178,6 +181,8 @@ pub fn build(params: ContextParams<'_>, pack_id: &str) -> ContextPack {
         .collect();
 
     // ---- 1. The unconditional layer -------------------------------------------------------
+    // With the reader's own scopes, not the search's: a preference of a project that is gone may
+    // be found, but it does not belong in every pack.
     let mut unconditional = unconditional_memories(&params, &visible);
     // Stable, so preferences the search did not find keep the store's order behind those it did.
     unconditional.sort_by_key(|m| {
@@ -389,10 +394,32 @@ struct Candidate {
     semantic_rank: Option<u32>,
 }
 
+/// The reader the search runs as: the caller, plus the projects whose zone is gone (D136).
+///
+/// Only those. A project that still has its zone, another agent's scope and another session's stay
+/// as closed as they were.
+fn search_reader(params: &ContextParams<'_>) -> ReaderScope {
+    let mut reader = params.reader.clone();
+    if params.include_orphaned {
+        match params.store.orphaned_project_zones() {
+            Ok(zones) => {
+                for zone in zones {
+                    reader = reader.with_project(zone);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not look up memories of removed projects"),
+        }
+    }
+    reader
+}
+
+/// `reader` is [`search_reader`]'s, and both scope checks below go through it: widening only one
+/// of them would leave one arm finding nothing new.
 fn memory_candidates(
     params: &ContextParams<'_>,
-    visible: &[String],
+    reader: &ReaderScope,
 ) -> (Vec<Candidate>, Option<String>) {
+    let visible = reader.visible_scopes();
     let mut note = None;
 
     // The lexical arm.
@@ -401,7 +428,7 @@ fn memory_candidates(
     if let Some(expr) = crate::lexical::task_expression(params.task) {
         match params.store.search_memories_with(
             &expr,
-            visible,
+            &visible,
             params.now,
             params.candidates,
             params.include_history,
@@ -478,7 +505,7 @@ fn memory_candidates(
         // Scope is filtered in SQL by the lexical arm, but the vector arm reaches chunks
         // directly and would happily return another agent's memory. Checked again here, and
         // this is the check that matters.
-        if !memory.scope.visible_from(params.reader) {
+        if !memory.scope.visible_from(reader) {
             continue;
         }
         let arm = match (entry.lexical_rank, entry.vector_rank) {
@@ -1194,6 +1221,86 @@ mod tests {
             !texts.iter().any(|t| t.contains("vault")),
             "another agent's memory reached the pack"
         );
+    }
+
+    fn project(store: &Store, root: &str) -> MemoryScope {
+        let id = store
+            .upsert_zone(&cortex_core::zones::Zone {
+                id: None,
+                root_path: root.into(),
+                name: root.to_string(),
+                color_hue: 0,
+                icon: None,
+                user_override: false,
+            })
+            .unwrap();
+        MemoryScope::Project(id.0)
+    }
+
+    /// D136.
+    #[test]
+    fn an_orphaned_project_memory_reaches_the_pack() {
+        let store = store();
+        let gone = project(&store, "/home/user/Projects/gone");
+        let id = write(&store, gone, MemoryKind::Fact, "the deployment target is staging");
+        let reader = ReaderScope::for_agent("a");
+        assert!(pack(&store, &reader, "deployment", 4096).items.is_empty());
+
+        store.prune_zones(&[]).unwrap();
+
+        let pack = pack(&store, &reader, "deployment", 4096);
+        assert_eq!(pack.items.len(), 1);
+        assert_eq!(pack.items[0].node_id, id.0);
+    }
+
+    #[test]
+    fn a_living_project_stays_closed_to_other_readers() {
+        let store = store();
+        let gone = project(&store, "/home/user/Projects/gone");
+        let living = project(&store, "/home/user/Projects/living");
+        write(&store, gone, MemoryKind::Fact, "the deployment target is staging");
+        write(&store, living, MemoryKind::Fact, "the deployment key lives in the vault");
+        store.prune_zones(&["/home/user/Projects/living".into()]).unwrap();
+
+        let pack = pack(&store, &ReaderScope::for_agent("a"), "deployment", 4096);
+        assert!(pack.items.iter().any(|i| i.text.contains("staging")));
+        assert!(
+            !pack.items.iter().any(|i| i.text.contains("vault")),
+            "a project that still exists was opened to a reader outside it"
+        );
+    }
+
+    #[test]
+    fn an_orphaned_preference_is_not_unconditional() {
+        let store = store();
+        let gone = project(&store, "/home/user/Projects/gone");
+        write(&store, gone, MemoryKind::Preference, "commit messages are written in Latin");
+        store.prune_zones(&[]).unwrap();
+        let reader = ReaderScope::for_agent("a");
+
+        assert!(pack(&store, &reader, "unrelated aardvark", 4096).items.is_empty());
+        // It is found like any other memory when the task is about it.
+        let matching = pack(&store, &reader, "commit messages", 4096);
+        assert_eq!(matching.items.len(), 1);
+        assert_eq!(matching.items[0].arm, PackArm::Lexical.as_str());
+    }
+
+    #[test]
+    fn orphans_stay_out_when_switched_off() {
+        let store = store();
+        let gone = project(&store, "/home/user/Projects/gone");
+        write(&store, gone, MemoryKind::Fact, "the deployment target is staging");
+        store.prune_zones(&[]).unwrap();
+
+        let reader = ReaderScope::for_agent("a");
+        let pack = build(
+            ContextParams {
+                include_orphaned: false,
+                ..ContextParams::new(&store, &reader, "deployment", 4096, 200)
+            },
+            "test",
+        );
+        assert!(pack.items.is_empty());
     }
 
     #[test]

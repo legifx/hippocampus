@@ -4029,3 +4029,44 @@ Tests (ask.rs): `an_agreed_memory_keeps_one_place_when_files_would_fill_the_answ
 `a_limit_below_three_reserves_nothing`.
 
 **Revisit if:** the 40 questions do not improve, or D120's twelve file questions lose a hit.
+
+### D136 — The search in `brain.context` reaches memories whose project zone is gone
+
+**Status:** ACCEPTED · 2026-12-23 · widens D74's project scope, for this search only
+
+`prune_zones` deletes a zone and leaves `project:<id>` standing in `memories.scope`. No reader can be
+given that id again, so the memory is still in force and unreachable. That held for 181 of 777 active
+memories (23 %), and none of them appeared in any of 615 replayed packs. Project memories that were
+delivered were useful in 68 % of cases, global ones in 50 %.
+
+The comment on `prune_zones`, that a stale zone "cannot leave dangling references behind", is true of
+`nodes`, whose foreign key falls back to `NULL`. It is not true of `memories.scope`, which is text.
+
+1. `Store::orphaned_project_zones` lists the project ids that memories in force name and `zones` does
+   not have.
+2. The search in `context::build` runs as the caller plus those ids, in the SQL scope list and in the
+   second check that also guards the vector arm. Zones that exist, agent scopes and session scopes
+   are never added. If the lookup fails, the search runs as the caller alone.
+3. The unconditional layer keeps the caller's own scopes. A preference of a removed project can be
+   found by a task that matches it; it is not in every pack.
+4. `brain.context` has it on, `brain.ask` off (`ContextParams::include_orphaned`). The 40 questions
+   for `brain.ask` are about global memories only and could not show a gain; it follows once there are
+   questions about project memories.
+
+The cost: once a project's zone is removed, its memories can be found by every agent that asks, not
+only by those working in it.
+
+**Open: the data itself.** Nothing is rewritten here, and repairing the scopes needs the owner's
+approval. `zones.id` has no `AUTOINCREMENT`, so SQLite may give a removed zone's id to a new zone.
+Memories of the old project then count as the new one's and are no longer orphaned; this change does
+not see them.
+
+**Not measured yet.** Expected from `bench/context-replay`: more than 0.15 additional useful or more
+than 0.10 additional needed memories per pack.
+
+Tests: `a_memory_whose_zone_was_pruned_is_reported_as_orphaned`,
+`a_memory_whose_zone_exists_is_not_orphaned` (memories.rs);
+`an_orphaned_project_memory_reaches_the_pack`, `a_living_project_stays_closed_to_other_readers`,
+`an_orphaned_preference_is_not_unconditional`, `orphans_stay_out_when_switched_off` (context.rs).
+
+**Revisit if:** the replay shows neither gain, or the scopes are repaired, which makes this unnecessary.
