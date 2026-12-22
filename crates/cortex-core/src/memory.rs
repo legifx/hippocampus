@@ -188,7 +188,7 @@ impl MemoryKind {
         })
     }
 
-    /// Included in every context pack regardless of the query, budget permitting.
+    /// Included in every context pack regardless of the query, inside a share of the budget (D134).
     ///
     /// Only preferences. The temptation is to add `Failure` here — an agent about to repeat a
     /// mistake would benefit — but failures are numerous and long, and a rule that fills the

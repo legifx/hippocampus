@@ -1,0 +1,18 @@
+[package]
+name = "context-replay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Replays the context requests a store has recorded, under several budget shares."
+publish = false
+
+[dependencies]
+cortex-core.workspace = true
+cortex-embed.workspace = true
+cortex-query.workspace = true
+cortex-store.workspace = true
+clap = { workspace = true, features = ["env"] }
+rusqlite.workspace = true
+serde_json.workspace = true

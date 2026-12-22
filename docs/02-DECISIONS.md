@@ -2194,7 +2194,7 @@ Four properties, each of which is there because omitting it is a known failure:
 - **The budget is in tokens and it is measured.** Characters divided by four is wrong by up to
   40 % on code and on German, and the direction of the error decides between wasting money and
   truncating a system prompt mid-structure.
-- **Preferences are unconditional.** They are tiny and their entire value is being present. If
+- **Preferences are unconditional.** (Amended by D134: inside a share of the budget.) They are tiny and their entire value is being present. If
   they do not fit, the call reports that the budget is too small rather than dropping them
   quietly, because an agent that silently loses "never run this without `--dry-run`" is worse
   than one that errors.
@@ -3946,3 +3946,49 @@ Tests (backup.rs): `a_backup_the_disk_cannot_hold_is_refused_before_it_writes`,
 **Revisit if:** the estimate for a full backup turns out to be too low in practice (it ignores the
 target's rollback journal, which `VACUUM INTO` keeps small), or the 1 % reserve refuses backups on
 disks that are large and deliberately kept full.
+
+### D134 — Standing preferences get a share of the pack, not first call on all of it
+
+**Status:** ACCEPTED · 2026-12-22 · amends the preference rule of D77
+
+The pack placed every preference before it looked at the task, on the assumption that preferences
+are a few words long. They are not: twelve global ones, written by agents over three months, came
+to about 1 500 tokens. With the working set behind them, a default budget of 2 048 was full before
+the search had a turn. Of 283 recorded packs, 133 carried nothing the search had found; in the last
+full week it was 27 of 37. Agents reported those preferences as noise 935 times and as helpful 3
+times. `MemoryKind::is_unconditional` warned of exactly this, about failures.
+
+Now:
+
+1. Retrieval runs before anything is placed, and preferences that match the task best come first.
+2. Unpinned preferences may take a quarter of the budget (`DEFAULT_PREFERENCE_SHARE`), the working
+   set 15 % (`DEFAULT_WORKING_SET_SHARE`). What does not fit still competes with every other memory
+   on its match with the task.
+3. A pin is a deliberate act and is not capped. Asking with `kinds=["preference"]` lifts the cap.
+4. Preferences left out are counted in the pack's notes, with how to ask for them.
+5. `brain.ask` builds its memory candidates from the same pack and keeps the first four. Those were
+   the first four preferences for every question, so a stored fact could hardly be found by asking.
+   It now builds the pack with both shares at zero; a preference that matches still competes.
+
+**Measured** with `bench/context-replay`, which rebuilds recorded requests from what the memory held
+at that moment, on 80 of the 123 most recent ones. A model scored every memory without knowing which
+variant had delivered it (2 = needed, 1 = useful, 0 = no bearing):
+
+| variant (preferences, working set) | needed per pack | useful per pack | tokens on no bearing |
+|---|---|---|---|
+| before (no cap) | 1.16 | 2.84 | 1 261 |
+| **25 %, 15 %** | **2.06** | **4.67** | **829** |
+| 10 %, 15 % | 2.05 | 4.76 | 832 |
+| 0 %, 15 % | 2.05 | 4.91 | 804 |
+| 25 %, 0 % | 2.17 | 5.17 | 938 |
+
+Useful memories: better in 58 packs, equal in 10, worse in 12. The variants with a cap do not differ
+by more than the noise; 25 % was chosen because it loses half as many needed preferences as 0 %
+(21 against 39 over the 80 packs).
+
+Tests (context.rs): `preferences_may_not_crowd_out_what_matches_the_task` (fails with the cap off),
+`the_preference_that_matches_the_task_gets_the_room_first`,
+`asking_for_preferences_by_name_lifts_the_cap`.
+
+**Revisit if:** agents report the loss of a standing rule, or a person rather than a model scores a
+sample and disagrees. The scores are one model's judgement.

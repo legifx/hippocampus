@@ -8,11 +8,14 @@
 //!
 //! ## The shape of one pack
 //!
-//! 1. **Preferences and pins, unconditionally.** They are three words long and their whole
-//!    value is being present. When they do not fit, the pack *says so* rather than dropping
-//!    them quietly: an agent that silently loses "never run this without a dry run" is worse
-//!    off than one that got an error.
-//! 2. **The working set** — what the human is doing right now.
+//! 1. **Pins and preferences, unconditionally — but inside a share of the budget** (D134).
+//!    Preferences were assumed to be three words long; in practice they are paragraphs, a dozen
+//!    of them filled the default budget, and nothing that matched the task was left room. So
+//!    they are ordered by how well they match the task and may take
+//!    [`DEFAULT_PREFERENCE_SHARE`] of the pack. Those left out are *named as left out* rather
+//!    than dropped quietly: an agent that silently loses "never run this without a dry run" is
+//!    worse off than one that was told to ask. A pin is a deliberate act and is not capped.
+//! 2. **The working set** — what the human is doing right now, inside a share of its own.
 //! 3. **Memories**, lexical ∪ semantic, fused by RRF and then diversified by MMR.
 //! 4. **The files those memories are about**, as a path and a byte range. Not content: the
 //!    agent has `fs.read` and now knows exactly which bytes to ask for.
@@ -52,6 +55,10 @@ pub const WORKING_SET_WINDOW_SECS: i64 = 4 * 60 * 60;
 /// How many unconditional memories are considered. A preference list longer than this is not a
 /// preference list.
 const MAX_UNCONDITIONAL: usize = 32;
+/// The part of the budget standing preferences may take before the task has been considered.
+pub const DEFAULT_PREFERENCE_SHARE: f64 = 0.25;
+/// The part of the budget the working set may take.
+pub const DEFAULT_WORKING_SET_SHARE: f64 = 0.15;
 
 /// The vector arm's two halves, over the **memory** collection.
 #[derive(Clone, Copy)]
@@ -83,6 +90,11 @@ pub struct ContextParams<'a> {
     pub mmr_lambda: f64,
     pub rrf_k: f64,
     pub chars_per_token: f64,
+    /// Upper bound on what unpinned preferences may take, as a part of the budget. `1.0` is
+    /// what every pack did before D134.
+    pub preference_share: f64,
+    /// The same for the working set.
+    pub working_set_share: f64,
 }
 
 impl<'a> ContextParams<'a> {
@@ -107,6 +119,8 @@ impl<'a> ContextParams<'a> {
             mmr_lambda: DEFAULT_LAMBDA,
             rrf_k: DEFAULT_RRF_K,
             chars_per_token: tokens::CHARS_PER_TOKEN,
+            preference_share: DEFAULT_PREFERENCE_SHARE,
+            working_set_share: DEFAULT_WORKING_SET_SHARE,
         }
     }
 }
@@ -154,42 +168,60 @@ pub fn build(params: ContextParams<'_>, pack_id: &str) -> ContextPack {
     let mut taken: HashSet<i64> = HashSet::new();
     let mut dropped = 0usize;
 
+    // Retrieval runs first although its results are placed third: how well a preference matches
+    // the task is what decides which preferences get the room they are allowed.
+    let (candidates, arm_note) = memory_candidates(&params, &visible);
+    let relevance: HashMap<i64, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(rank, c)| (c.memory.node_id, rank))
+        .collect();
+
     // ---- 1. The unconditional layer -------------------------------------------------------
-    let unconditional = unconditional_memories(&params, &visible);
-    let mut unconditional_dropped = 0usize;
+    let mut unconditional = unconditional_memories(&params, &visible);
+    // Stable, so preferences the search did not find keep the store's order behind those it did.
+    unconditional.sort_by_key(|m| {
+        (!m.pinned, relevance.get(&m.node_id).copied().unwrap_or(usize::MAX))
+    });
+    // Asking for preferences by name is asking for all of them.
+    let preference_room = if params.kinds.contains(&MemoryKind::Preference) {
+        available
+    } else {
+        share_of(available, params.preference_share)
+    };
+    let mut preference_used = 0usize;
+    let mut left_out: Vec<i64> = Vec::new();
     for memory in unconditional {
         let item = memory_item(&memory, PackArm::Unconditional, 0.0, None, None, params.chars_per_token);
-        if used + item.tokens > available {
-            unconditional_dropped += 1;
-            dropped += 1;
+        let over_share = !memory.pinned && preference_used + item.tokens > preference_room;
+        if over_share || used + item.tokens > available {
+            left_out.push(memory.node_id);
             continue;
+        }
+        if !memory.pinned {
+            preference_used += item.tokens;
         }
         used += item.tokens;
         taken.insert(item.node_id);
         items.push(item);
     }
-    if unconditional_dropped > 0 {
-        notes.push(format!(
-            "{unconditional_dropped} preference(s) or pinned memories did not fit in \
-             {} tokens and were left out — the budget is too small for them",
-            params.budget_tokens
-        ));
-    }
 
     // ---- 2. The working set ---------------------------------------------------------------
+    let working_room = share_of(available, params.working_set_share);
+    let mut working_used = 0usize;
     let working = working_set_items(&params);
     for item in working {
-        if used + item.tokens > available {
+        if working_used + item.tokens > working_room || used + item.tokens > available {
             dropped += 1;
             continue;
         }
+        working_used += item.tokens;
         used += item.tokens;
         taken.insert(item.node_id);
         items.push(item);
     }
 
     // ---- 3. Memories, fused and then diversified ------------------------------------------
-    let (candidates, arm_note) = memory_candidates(&params, &visible);
     if let Some(note) = arm_note {
         notes.push(note);
     }
@@ -208,7 +240,8 @@ pub fn build(params: ContextParams<'_>, pack_id: &str) -> ContextPack {
             params.chars_per_token,
         );
         if used + item.tokens > available {
-            dropped += 1;
+            // A preference already left out above is counted once, below.
+            dropped += usize::from(!left_out.contains(&item.node_id));
             continue;
         }
         used += item.tokens;
@@ -227,6 +260,19 @@ pub fn build(params: ContextParams<'_>, pack_id: &str) -> ContextPack {
             taken.insert(item.node_id);
             items.push(item);
         }
+    }
+
+    // A preference over the share still competes in step 3 on its own merit, so what is reported
+    // is what no step found room for.
+    left_out.retain(|id| !taken.contains(id));
+    dropped += left_out.len();
+    if !left_out.is_empty() {
+        notes.push(format!(
+            "{} preference(s) or pinned memories were left out: the budget is too small for all \
+             of them and they may not crowd out what matches the task. Ask with \
+             kinds=[\"preference\"] and a larger budget to see them",
+            left_out.len()
+        ));
     }
 
     // The reservation above should make this exact, and "should" is not a guarantee anybody can
@@ -267,6 +313,11 @@ pub fn build(params: ContextParams<'_>, pack_id: &str) -> ContextPack {
 // ---------------------------------------------------------------------------
 // The layers
 // ---------------------------------------------------------------------------
+
+/// `share` of `available`, as whole tokens. Out-of-range shares are clamped rather than trusted.
+fn share_of(available: usize, share: f64) -> usize {
+    (available as f64 * share.clamp(0.0, 1.0)) as usize
+}
 
 fn unconditional_memories(params: &ContextParams<'_>, visible: &[String]) -> Vec<Memory> {
     let filter = MemoryFilter {
@@ -889,6 +940,98 @@ mod tests {
             "preferences were dropped without a word: {:?}",
             pack.notes
         );
+    }
+
+    fn long_preferences(store: &Store, count: usize) {
+        for index in 0..count {
+            write(
+                store,
+                MemoryScope::Global,
+                MemoryKind::Preference,
+                &format!("standing preference {index}: {}", "how trailers should sound and look ".repeat(12)),
+            );
+        }
+    }
+
+    /// D134. Twelve paragraph-long preferences filled the default budget, and two packs in three
+    /// carried nothing that matched the task.
+    #[test]
+    fn preferences_may_not_crowd_out_what_matches_the_task() {
+        let store = store();
+        long_preferences(&store, 20);
+        // As long as a real one. A one-line fact slips into the gap the last preference leaves,
+        // and the control below would pass for the wrong reason.
+        write(
+            &store,
+            MemoryScope::Global,
+            MemoryKind::Fact,
+            &format!("the watcher debounces for {}", "three hundred milliseconds after a rename ".repeat(14)),
+        );
+        let reader = ReaderScope::for_agent("a");
+        let build_with = |share: f64| {
+            build(
+                ContextParams {
+                    preference_share: share,
+                    ..ContextParams::new(&store, &reader, "why the watcher debounces", 2048, 200)
+                },
+                "test",
+            )
+        };
+        let has_fact = |p: &ContextPack| p.items.iter().any(|i| i.text.contains("debounces"));
+
+        assert!(!has_fact(&build_with(1.0)), "without the cap this test proves nothing");
+        let capped = build_with(DEFAULT_PREFERENCE_SHARE);
+        assert!(has_fact(&capped), "the preferences crowded out the one memory that matched");
+
+        let preference_tokens: usize = capped
+            .items
+            .iter()
+            .filter(|i| i.arm == PackArm::Unconditional.as_str())
+            .map(|i| i.tokens)
+            .sum();
+        assert!(preference_tokens > 0, "the cap is a cap, not a removal");
+        assert!(preference_tokens <= share_of(2048, DEFAULT_PREFERENCE_SHARE));
+        assert!(
+            capped.notes.iter().any(|n| n.contains("preference(s)")),
+            "preferences were left out without a word: {:?}",
+            capped.notes
+        );
+    }
+
+    #[test]
+    fn the_preference_that_matches_the_task_gets_the_room_first() {
+        let store = store();
+        write(
+            &store,
+            MemoryScope::Global,
+            MemoryKind::Preference,
+            "aardvark taxonomy is always written in Latin",
+        );
+        long_preferences(&store, 20);
+        let reader = ReaderScope::for_agent("a");
+        let pack = pack(&store, &reader, "sort the aardvark taxonomy", 1024);
+        assert!(pack.items[0].text.contains("aardvark"), "{:?}", pack.items[0].text);
+        assert_eq!(pack.items[0].arm, PackArm::Unconditional.as_str());
+    }
+
+    #[test]
+    fn asking_for_preferences_by_name_lifts_the_cap() {
+        let store = store();
+        long_preferences(&store, 10);
+        let reader = ReaderScope::for_agent("a");
+        let count = |kinds: &[MemoryKind]| {
+            build(
+                ContextParams {
+                    kinds,
+                    ..ContextParams::new(&store, &reader, "unrelated aardvark", 4096, 200)
+                },
+                "test",
+            )
+            .items
+            .len()
+        };
+        assert_eq!(count(&[MemoryKind::Preference]), 10);
+        assert!(count(&[]) < 10);
     }
 
     /// Definition of Done §3, at the three budgets it names.

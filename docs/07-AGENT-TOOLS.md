@@ -25,9 +25,9 @@ basis each — so that you can report an outcome and argue with a memory without
 words a second time. A pack that spent its budget four times over would be a pack that does not
 have one. Everything else on this page exists so that what it returns can
 be corrected, attributed or improved. It answers with a block fitted to a token budget:
-preferences that always apply, what the human has open right now, the memories that bear on the
-task, and the files those memories are about. Each item carries who wrote it, when, and which
-arm found it.
+preferences that apply (up to a quarter of the budget, best match first), what the human has open
+right now, the memories that bear on the task, and the files those memories are about. Each item
+carries who wrote it, when, and which arm found it.
 
 **`brain_remember(text, kind, scope)`** — anything you worked out that would cost the next
 session the same effort. A `fact`, a `preference`, a `procedure`, a `decision`, a `failure`, an

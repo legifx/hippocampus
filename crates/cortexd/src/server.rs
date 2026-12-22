@@ -1724,6 +1724,8 @@ async fn dispatch_inner(
                     chars_per_token: params
                         .chars_per_token
                         .unwrap_or(cortex_core::tokens::CHARS_PER_TOKEN),
+                    preference_share: cortex_query::context::DEFAULT_PREFERENCE_SHARE,
+                    working_set_share: cortex_query::context::DEFAULT_WORKING_SET_SHARE,
                 },
                 &pack_id,
             );
@@ -1896,6 +1898,11 @@ async fn dispatch_inner(
                     mmr_lambda: cortex_query::context::DEFAULT_LAMBDA,
                     rrf_k: daemon.config.search.rrf_k,
                     chars_per_token: cortex_core::tokens::CHARS_PER_TOKEN,
+                    // A question wants what answers it. Only the first four memories are taken
+                    // below, and with a share for preferences those four were always the same
+                    // standing preferences, whatever was asked (D134).
+                    preference_share: 0.0,
+                    working_set_share: 0.0,
                 },
                 &pack_id(now, &ctx.actor, &question),
             );

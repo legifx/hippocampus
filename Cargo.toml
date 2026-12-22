@@ -21,6 +21,7 @@ members = [
     "bench/corpus-gen",
     "bench/latency",
     "bench/goldset",
+    "bench/context-replay",
 ]
 
 [workspace.package]
