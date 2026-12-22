@@ -3986,6 +3986,10 @@ Useful memories: better in 58 packs, equal in 10, worse in 12. The variants with
 by more than the noise; 25 % was chosen because it loses half as many needed preferences as 0 %
 (21 against 39 over the 80 packs).
 
+`brain.ask`, 40 questions a model wrote from 40 stored memories, old and new daemon on one copy of the
+store, without the decision model: the memory was among the answers 0 times before and 37 times after.
+The model knew the memory it asked about, so real questions will do worse than that.
+
 Tests (context.rs): `preferences_may_not_crowd_out_what_matches_the_task` (fails with the cap off),
 `the_preference_that_matches_the_task_gets_the_room_first`,
 `asking_for_preferences_by_name_lifts_the_cap`.
