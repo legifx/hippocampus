@@ -170,10 +170,17 @@ impl Store {
 
     /// The vectors for these are gone from the index; forget the note.
     pub fn forget_dead_chunks(&self, chunks: &[ChunkId]) -> Result<()> {
-        let conn = self.conn();
-        for chunk in chunks {
-            conn.execute("DELETE FROM dead_chunks WHERE chunk_id = ?1", [chunk.0])?;
+        // One transaction: a removed directory leaves tens of thousands of notes, and a commit
+        // for each of them is what the time would go into.
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM dead_chunks WHERE chunk_id = ?1")?;
+            for chunk in chunks {
+                stmt.execute([chunk.0])?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -258,6 +265,55 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(count as usize)
+    }
+
+    /// The ids behind [`Self::indexable_vector_count`] that are greater than `after`, ascending.
+    pub fn indexable_vector_ids_after(
+        &self,
+        model: ModelRef<'_>,
+        after: i64,
+    ) -> Result<Vec<ChunkId>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT c.id FROM chunks c
+             JOIN nodes n ON n.id = c.node_id
+             JOIN embeddings e
+                 ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2
+             WHERE c.id > ?3 AND n.path IS NOT NULL
+             ORDER BY c.id",
+        )?;
+        let ids = stmt
+            .query_map(params![model.id, model.version, after], |r| Ok(ChunkId(r.get(0)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    /// The vectors of these file chunks. A chunk that has none, or is gone, is left out.
+    pub fn vectors_for_chunks(
+        &self,
+        model: ModelRef<'_>,
+        chunks: &[ChunkId],
+    ) -> Result<Vec<(ChunkId, Vec<f32>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT e.dim, e.vector FROM chunks c
+             JOIN nodes n ON n.id = c.node_id
+             JOIN embeddings e
+                 ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2
+             WHERE c.id = ?3 AND n.path IS NOT NULL",
+        )?;
+        let mut out = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let row = stmt
+                .query_row(params![model.id, model.version, chunk.0], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .optional()?;
+            if let Some((dim, blob)) = row {
+                out.push((*chunk, decode_vector(&blob, dim as usize)?));
+            }
+        }
+        Ok(out)
     }
 
     /// Every chunk that has a vector, with the vector, handed to `f` one at a time.

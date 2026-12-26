@@ -69,7 +69,11 @@ pub struct Daemon {
     pub trash: cortex_agent::trash::Trash,
     pub database_path: PathBuf,
     pub started: Instant,
-    /// Signalled when a client calls `shutdown`.
+    /// Signalled when a client calls `shutdown`, or on a signal.
+    ///
+    /// Always with `notify_one`. `notify_waiters` wakes only who is waiting at that instant, and
+    /// `serve` is not while it accepts a connection: the request was lost then, and the daemon
+    /// stood there with its stages stopped until it was killed.
     pub shutdown: Arc<Notify>,
     /// The federation worker's handle (M7). Always present; usually off.
     pub federation: Arc<crate::sync_stage::Federation>,
@@ -2887,7 +2891,7 @@ async fn dispatch_inner(
 
         method::SHUTDOWN => {
             daemon.ingest.stop();
-            daemon.shutdown.notify_waiters();
+            daemon.shutdown.notify_one();
             json(serde_json::json!({ "stopping": true }))
         }
 

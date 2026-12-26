@@ -63,6 +63,13 @@ const BULKY_DIRS: &[&str] = &[
     ".dart_tool",
     ".venv",
     "venv",
+    "site-packages",
+    ".uv-cache",
+    ".ruff_cache",
+    ".tox",
+    ".zig-cache",
+    "zig-pkg",
+    ".turbo",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -83,6 +90,8 @@ const BULKY_EXTENSIONS: &[&str] = &[
     // for questions about projects they had nothing to do with. Their paths stay searchable.
     "jsonl", "ndjson", "parquet", "arrow", "feather", "npy", "npz", "safetensors", "gguf", "onnx",
     "pt", "ckpt",
+    // What a compiler notes down for its next run.
+    "tsbuildinfo",
 ];
 
 /// What the classifier is allowed to do with a path.
@@ -159,7 +168,7 @@ pub fn classify(path: &Path, extra: &[String]) -> Verdict {
         let Some(name) = component.as_os_str().to_str() else {
             continue;
         };
-        if BULKY_DIRS.contains(&name) {
+        if is_bulky_dir(name) {
             return Verdict::MetadataOnly;
         }
     }
@@ -173,12 +182,17 @@ pub fn classify(path: &Path, extra: &[String]) -> Verdict {
     Verdict::Allow
 }
 
+/// A project with more than one virtual environment names them `.venv-something`.
+fn is_bulky_dir(name: &str) -> bool {
+    BULKY_DIRS.contains(&name) || name.starts_with(".venv-")
+}
+
 /// Whether an entire directory subtree can be skipped during a walk.
 ///
 /// Descending into `node_modules` to record half a million paths costs far more than it is
 /// worth, and nothing in there is a document a human is looking for.
 pub fn should_skip_subtree(dir_name: &str) -> bool {
-    BULKY_DIRS.contains(&dir_name) || SENSITIVE_DIRS.iter().any(|d| d.eq_ignore_ascii_case(dir_name))
+    is_bulky_dir(dir_name) || SENSITIVE_DIRS.iter().any(|d| d.eq_ignore_ascii_case(dir_name))
 }
 
 /// The marker a directory carries to keep itself and everything below it out of the index.
@@ -358,10 +372,10 @@ mod tests {
 
     #[test]
     fn whole_subtrees_are_skippable() {
-        for dir in ["node_modules", ".git", "target", ".cache", ".ssh"] {
+        for dir in ["node_modules", ".git", "target", ".cache", ".ssh", ".uv-cache", ".venv-tts"] {
             assert!(should_skip_subtree(dir), "{dir} should be skippable");
         }
-        for dir in ["Documents", "src", "photos"] {
+        for dir in ["Documents", "src", "photos", ".venvironment"] {
             assert!(!should_skip_subtree(dir), "{dir} must not be skipped");
         }
     }
