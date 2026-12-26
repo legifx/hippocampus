@@ -541,7 +541,7 @@ one per chunk is the wrong trade. At 384 dimensions and `f32` it is 1.5 kB.
 ---
 
 ### D27 — The vector index is memory-mapped, and the memory budget is read as anonymous memory
-**Status:** ACCEPTED
+**Status:** ACCEPTED · how it is written to is superseded by D137
 
 The usearch index is opened with `view` (mmap, read-only) and promoted to a heap copy only while
 something is writing to it; the embedding stage maps it again once it has caught up.
@@ -4070,3 +4070,97 @@ Tests: `a_memory_whose_zone_was_pruned_is_reported_as_orphaned`,
 `an_orphaned_preference_is_not_unconditional`, `orphans_stay_out_when_switched_off` (context.rs).
 
 **Revisit if:** the replay shows neither gain, or the scopes are repaired, which makes this unnecessary.
+
+### D137 — The vector index stays mapped, and upkeep repairs it instead of rebuilding it
+
+**Status:** ACCEPTED · 2026-12-26 · replaces the promotion to the heap in D27
+
+On a machine with 1.6 million vectors the daemon held 4.5 GiB of anonymous memory fifteen minutes
+after a start, against a budget of 250 MB. Four causes in the index, each found in the running
+process or its log:
+
+1. **The first write loaded the index onto the heap, and it stayed there.** It was mapped again only
+   when the backlog first drained, once per process. Every edited file after that kept a 1.4 GiB file
+   on the heap until the next restart.
+2. **One unreadable chunk switched the upkeep off.** The queue walk of D131 settles on a sweep that
+   embeds nothing. That path did not drop dead vectors, compare the counts or map the index again.
+3. **Any difference meant a full rebuild.** `expected=1583271 present=1583270` cost eleven minutes.
+   Differences were routine: a chunk whose text is already embedded, such as a copied file, never
+   enters the queue and so never reached the index.
+4. **A shutdown wrote the whole index** and was cut off a quarter of the way through.
+
+What changed:
+
+1. The index has two layers: the mapped file, which is never written to, and a small graph on the
+   heap for what changed since. Removed and replaced keys are hidden in the file. A search asks both.
+2. `save` writes the small graph and a sidecar that names it. `fold` merges it into a new file past
+   32 768 changes or a sixteenth of the index, whichever is more. A rebuild prepares the new file
+   while the old one keeps answering.
+3. Upkeep runs on every settled pass, whichever way it settled, and every five minutes or 4096
+   embeddings during a backlog, before the claim. It adds what is missing and removes what is left
+   over. It rebuilds only when more than half has changed or a third of the file is holes, and gives
+   a rebuild up when the daemon is asked to stop. The
+   full comparison runs at most every 30 minutes; in between, only chunks newer than the last pass are
+   looked at.
+4. The order of the tables in the queries that read vectors back is fixed (`CROSS JOIN`). Left to
+   the planner, a rebuild read every vector and sorted them on the heap, and finding the vectors of
+   908 memories read all 1.2 million: more than 100 seconds, now 0.4.
+5. The note about a dead chunk is deleted after the index has been saved without it. A chunk id that
+   SQLite has handed out again gets the new chunk's vector.
+6. The cross-encoder is released after `unload_after_idle_secs`, like the embedder (D103). It reloads
+   in the call that needs it, because none of its callers has a frame budget. `brain.context` and
+   `brain.ask` wait for the embedder too, 1.4 seconds once. Released models had been rare, since the
+   upkeep that releases them was off; now the first call of a session often meets one. A search still
+   answers without the semantic arm, as D103 decided. A pause releases both models.
+7. The CPU sessions run without ONNX Runtime's arena, which keeps every size it was ever asked for.
+   With it the embedder grew from 739 to 1644 MB within two batches; without it, it stays at 793 and
+   embeds a fifth more slowly.
+8. Removing a directory goes in transactions of 200 ms with a gap of 100 ms, and waits when somebody
+   else holds the database. As one transaction it held the write lock for minutes on a tree of 95 000
+   files, and every other write failed meanwhile. A number of files was no better measure: 256 files of
+   training data held it for three minutes.
+9. The built-in list of bulky directories gains `site-packages`, `.venv-*`, `.uv-cache`, `.zig-cache`
+   and a few more of the same kind, and `*.tsbuildinfo`.
+10. A search keeps 2048 candidates instead of the library's default. Found while comparing the answers
+   of the old index with the new one: `backup.rs`, the best answer to one question by exact search,
+   was missing. Over 30 questions the old index found 62 % of the ten best by exact search, the new
+   one 80 %, and with this depth 98 %, for 4.6 ms instead of 0.7.
+11. `shutdown` uses `notify_one`. `notify_waiters` was lost when a connection arrived at the same
+   moment, and the daemon then stood with its stages stopped until it was killed (3 of 40 runs of
+   `a_session_survives_a_daemon_restart` under load, 0 of 44 since).
+12. A directory the daemon may not read no longer stops the walk that sets the watches. `lost+found`
+    at the top of a partition had been hidden by the watch budget running out first; with a third of
+    the directories gone the walk reached it, and the whole root was left unwatched.
+
+**Measured** on the reference machine, before and after. The exclusions are part of it: a
+`.brainignore` over the git worktrees and one training corpus, and item 9.
+
+| | before | after |
+|---|---|---|
+| Anonymous memory and swap, nothing to do | 5 179 MiB, never released | 196 MiB |
+| the same, embedding a backlog | 5 179 MiB | 950–980 MiB |
+| the same, both models loaded | 5 179 MiB | 1 630–1 880 MiB |
+| Index file | 1 401 MiB, 1.6 million vectors | 680 MiB, 779 000 vectors |
+| Path index | 200 MiB | 61 MiB |
+| Directories watched | 20 000 of 39 600 | 10 131 of 10 131 |
+| Shutdown | 21 s, or killed after 90 | 1 s |
+| Hits that are not copies, caches or training data, ten questions, top 40 | 129 of 400 | 400 of 400 |
+
+A rebuild of 779 000 vectors took 580 s on one niced core and at most 700 MiB on top. "Nothing to do"
+was measured on a copy of the store with the backlog paused; while there is a backlog the embedder
+stays. `bench-latency` has not been run, because it needs an idle machine.
+
+Tests: `writing_to_a_mapped_index_leaves_it_mapped`, `saving_keeps_the_base_file_and_survives_a_reopen`,
+`a_crash_between_the_new_base_and_the_old_delta_is_harmless`, `both_layers_search_at_the_measured_depth`,
+`holes_left_by_earlier_folds_are_counted`,
+`a_lost_delta_leaves_a_gap_and_not_an_outdated_vector` (vectors.rs);
+`a_small_drift_is_repaired_and_not_rebuilt`, `a_copied_file_becomes_findable_without_a_full_comparison`,
+`a_reused_chunk_id_gets_the_new_chunks_vector`, `an_unreadable_chunk_does_not_stop_the_upkeep`,
+`a_shutdown_does_not_wait_for_a_rebuild` (embed_stage.rs); `vectors_are_read_in_order_and_never_sorted`
+(embeddings.rs); `removing_a_directory_spares_its_neighbours`,
+`a_removal_in_many_steps_removes_everything_once`, `the_files_of_a_directory_are_found_by_path`,
+`a_busy_database_is_asked_again_and_a_broken_one_is_not`
+(queries.rs); `a_directory_that_may_not_be_read_does_not_stop_the_walk` (watcher.rs).
+
+**Revisit if:** folding shows up in the disk writes of a normal day, or the path index (about 700
+bytes per path) becomes the largest item left.

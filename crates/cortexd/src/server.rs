@@ -69,7 +69,11 @@ pub struct Daemon {
     pub trash: cortex_agent::trash::Trash,
     pub database_path: PathBuf,
     pub started: Instant,
-    /// Signalled when a client calls `shutdown`.
+    /// Signalled when a client calls `shutdown`, or on a signal.
+    ///
+    /// Always with `notify_one`. `notify_waiters` wakes only who is waiting at that instant, and
+    /// `serve` is not while it accepts a connection: the request was lost then, and the daemon
+    /// stood there with its stages stopped until it was killed.
     pub shutdown: Arc<Notify>,
     /// The federation worker's handle (M7). Always present; usually off.
     pub federation: Arc<crate::sync_stage::Federation>,
@@ -1679,6 +1683,7 @@ async fn dispatch_inner(
             let surface = surface(daemon, &ctx.actor, &auditor);
             surface.gate("brain.context").map_err(tool_error)?;
             daemon.activity.ping();
+            embedder_for_an_agent(daemon).await;
 
             let reader = surface.reader_scope(
                 params.session_id.as_deref(),
@@ -1782,6 +1787,7 @@ async fn dispatch_inner(
             if question.is_empty() {
                 return Err(RpcError::invalid_params("question is empty"));
             }
+            embedder_for_an_agent(daemon).await;
             let limit = params.limit.unwrap_or(5).clamp(1, 12);
             // The peer is asked first and answers while this machine searches (D126): its
             // deadline runs alongside retrieval and the decision model, not after them.
@@ -2887,7 +2893,7 @@ async fn dispatch_inner(
 
         method::SHUTDOWN => {
             daemon.ingest.stop();
-            daemon.shutdown.notify_waiters();
+            daemon.shutdown.notify_one();
             json(serde_json::json!({ "stopping": true }))
         }
 
@@ -2904,6 +2910,19 @@ fn rebuild_index(daemon: &Arc<Daemon>) -> cortex_store::error::Result<()> {
     let paths = daemon.store.all_paths_with_ids()?;
     *daemon.index.write().unwrap() = PathIndex::build(paths);
     Ok(())
+}
+
+/// Bring a released embedding model back before an agent's question is answered.
+///
+/// D103 answers a query without the semantic arm rather than make a keystroke wait. An agent's
+/// first call after a quiet hour is not a keystroke: it is the one the session is built on, and it
+/// is worth the 1.4 seconds (D137).
+async fn embedder_for_an_agent(daemon: &Arc<Daemon>) {
+    let semantics = daemon.semantics.clone();
+    let woken = tokio::task::spawn_blocking(move || semantics.ensure_embedder_resident()).await;
+    if let Ok(Err(e)) = woken {
+        tracing::warn!(error = %e, "answering an agent without the embedding model");
+    }
 }
 
 /// Build the tool surface for one call.

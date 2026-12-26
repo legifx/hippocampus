@@ -276,8 +276,52 @@ impl Store {
     /// Episodes deliberately survive — they are the ground truth the index is rebuilt from,
     /// and an episode about a file that no longer exists is the entire point of an episodic
     /// memory.
+    ///
+    /// A large directory goes in portions, each its own transaction. As one it held the write lock
+    /// for minutes, and nobody else could store anything until it was through (D137). Interrupted
+    /// halfway, the rest is found by the next reconcile.
     pub fn remove_path(&self, path: &Path) -> Result<usize> {
-        remove_path_on(&self.conn(), path)
+        let removed = self.remove_files(&self.files_under(path)?, REMOVE_FOR)?;
+        // The directories, and whatever was written meanwhile.
+        Ok(removed + patiently(|| remove_path_on(&self.conn(), path))?)
+    }
+
+    /// Remove files, holding the write lock for about `slice` at a time.
+    ///
+    /// Time and not a number of files: one file may have no chunks and the next one thousands, and
+    /// 256 of the latter kept everybody else waiting for three minutes.
+    fn remove_files(&self, files: &[i64], slice: std::time::Duration) -> Result<usize> {
+        let mut done = 0;
+        while done < files.len() {
+            if done > 0 {
+                std::thread::sleep(REMOVE_PAUSE);
+            }
+            done += patiently(|| {
+                self.batch(|batch| {
+                    let started = std::time::Instant::now();
+                    let mut removed = 0;
+                    for file in &files[done..] {
+                        bury_chunks_on(batch.tx, "n.id = ?1", file)?;
+                        batch.tx.execute("DELETE FROM nodes WHERE id = ?1", [file])?;
+                        removed += 1;
+                        if started.elapsed() >= slice {
+                            break;
+                        }
+                    }
+                    Ok(removed)
+                })
+            })?;
+        }
+        Ok(done)
+    }
+
+    fn files_under(&self, path: &Path) -> Result<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(FILES_BELOW)?;
+        let files = stmt
+            .query_map([path_to_str(path)?], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(files)
     }
 
     /// Set a node's parent, linking it into the directory graph.
@@ -774,21 +818,50 @@ fn append_episode_on(
 /// deleted build directory left thousands of orphan vectors behind, the embedding stage saw
 /// `present > expected` and rebuilt the whole index — minutes of CPU and disk on a large corpus,
 /// again after every churn of that directory (0009 migration, D128).
-fn bury_chunks_on(conn: &rusqlite::Connection, filter: &str, path: &str) -> Result<()> {
+fn bury_chunks_on(conn: &rusqlite::Connection, filter: &str, value: impl rusqlite::ToSql) -> Result<()> {
     let chunks =
         format!("SELECT c.id FROM chunks c JOIN nodes n ON n.id = c.node_id WHERE {filter}");
-    conn.execute(&format!("DELETE FROM chunks_fts WHERE rowid IN ({chunks})"), [path])?;
-    conn.execute(&format!("INSERT OR IGNORE INTO dead_chunks (chunk_id) {chunks}"), [path])?;
+    conn.execute(&format!("DELETE FROM chunks_fts WHERE rowid IN ({chunks})"), [&value])?;
+    conn.execute(&format!("INSERT OR IGNORE INTO dead_chunks (chunk_id) {chunks}"), [&value])?;
     Ok(())
+}
+
+/// Everything below the directory `?1`: `0` is the character after `/`.
+///
+/// A range and not `LIKE ?1 || '/%'`, which reads every node there is, and in which the underscore
+/// of `my_project` also matches the hyphen of `my-project`.
+const BELOW: &str = "path > ?1 || '/' AND path < ?1 || '0'";
+
+/// The files below the directory `?1`. `+kind` keeps the planner off the index on `kind`, which lists
+/// every file there is: half a second for each directory of a large tree.
+const FILES_BELOW: &str =
+    "SELECT id FROM nodes WHERE +kind = 'file' AND path > ?1 || '/' AND path < ?1 || '0'";
+
+/// How long a removal holds the write lock, and the gap it leaves for other writers. SQLite asks
+/// again every 100 ms while it waits for the lock, so a shorter gap is one a waiting writer mostly
+/// sleeps through.
+const REMOVE_FOR: std::time::Duration = std::time::Duration::from_millis(200);
+pub const REMOVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How often a removal is tried again when the database stays busy, each time after a full
+/// `busy_timeout`. Giving up on a directory at the first refusal meant that everything below it
+/// was then removed path by path.
+const REMOVE_RETRIES: usize = 12;
+
+fn patiently<T>(mut write: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..REMOVE_RETRIES {
+        match write() {
+            Err(e) if e.is_busy() => {}
+            result => return result,
+        }
+    }
+    write()
 }
 
 fn remove_path_on(conn: &rusqlite::Connection, path: &Path) -> Result<usize> {
     let path = path_to_str(path)?;
-    bury_chunks_on(conn, "n.path = ?1 OR n.path LIKE ?1 || '/%'", path)?;
-    Ok(conn.execute(
-        "DELETE FROM nodes WHERE path = ?1 OR path LIKE ?1 || '/%'",
-        [path],
-    )?)
+    bury_chunks_on(conn, &format!("n.path = ?1 OR {BELOW}"), path)?;
+    Ok(conn.execute(&format!("DELETE FROM nodes WHERE path = ?1 OR {BELOW}"), [path])?)
 }
 
 fn rename_node_on(conn: &rusqlite::Connection, from: &Path, to: &Path) -> Result<usize> {
@@ -1133,6 +1206,71 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.all_paths().unwrap(), vec!["/a/target.txt"]);
+    }
+
+    #[test]
+    fn removing_a_directory_spares_its_neighbours() {
+        let store = store_with(&[
+            "/a/my_dir/x.md",
+            "/a/my-dir/x.md",
+            "/a/my_dir2/x.md",
+            "/a/my_dir.md",
+        ]);
+        assert_eq!(store.remove_path(Path::new("/a/my_dir")).unwrap(), 1);
+        for path in ["/a/my-dir/x.md", "/a/my_dir2/x.md", "/a/my_dir.md"] {
+            assert!(store.node_by_path(Path::new(path)).unwrap().is_some(), "{path} is gone");
+        }
+    }
+
+    #[test]
+    fn a_busy_database_is_asked_again_and_a_broken_one_is_not() {
+        let busy = || {
+            let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+            StoreError::from(rusqlite::Error::SqliteFailure(code, None))
+        };
+        let mut calls = 0;
+        let result = patiently(|| {
+            calls += 1;
+            if calls < 3 { Err(busy()) } else { Ok(calls) }
+        });
+        assert_eq!(result.unwrap(), 3);
+
+        let mut calls = 0;
+        let result: Result<()> = patiently(|| {
+            calls += 1;
+            Err(StoreError::corrupt("broken"))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+
+        assert!(patiently(|| Err::<(), _>(busy())).unwrap_err().is_busy(), "it gives up in the end");
+    }
+
+    #[test]
+    fn a_removal_in_many_steps_removes_everything_once() {
+        // A slice of zero is one transaction per file. Every chunk is noted for the vector index.
+        let store = Store::open_in_memory().unwrap();
+        for i in 0..4 {
+            chunked(&store, &format!("/big/{i}.md"), &format!("alpha {i}"));
+        }
+        chunked(&store, "/bigger/stays.md", "beta");
+        let files = store.files_under(Path::new("/big")).unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(store.remove_files(&files, std::time::Duration::ZERO).unwrap(), 4);
+        assert_eq!(store.dead_chunks(10).unwrap().len(), 4);
+        assert!(store.nodes_under(Path::new("/big")).unwrap().is_empty());
+        assert_eq!(store.all_paths().unwrap(), vec!["/bigger/stays.md"]);
+    }
+
+    #[test]
+    fn the_files_of_a_directory_are_found_by_path() {
+        // By `kind` it would read every file in the index, for every directory removed.
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.conn();
+        let plan: String = conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {FILES_BELOW}"), ["/a"], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("path>? AND path<?"), "{plan}");
     }
 
     #[test]

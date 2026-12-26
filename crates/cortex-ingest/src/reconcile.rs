@@ -17,10 +17,11 @@
 use cortex_core::denylist;
 use cortex_core::ids::NodeId;
 use cortex_core::model::{Action, Actor, NodeKind};
-use cortex_store::queries::NodeUpsert;
+use cortex_store::queries::{NodeUpsert, REMOVE_PAUSE};
 use cortex_store::Store;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Nodes written per transaction. Large enough that commit cost disappears, small enough that
 /// a failure rolls back a comprehensible amount of work.
@@ -131,9 +132,16 @@ pub fn reconcile(store: &Store, root: &Path, extra_deny: &[String], now: i64) ->
     vanished.sort_by_key(|node| node.path.components().count());
 
     let mut removed_roots: Vec<PathBuf> = Vec::new();
+    let mut last_gap = Instant::now();
     for node in vanished {
         if removed_roots.iter().any(|p| node.path.starts_with(p)) {
             continue;
+        }
+        // Thousands of single files in a row leave other writers no more room than one large
+        // directory does (D137).
+        if last_gap.elapsed() > REMOVE_PAUSE * 2 {
+            std::thread::sleep(REMOVE_PAUSE);
+            last_gap = Instant::now();
         }
         match store.remove_path(&node.path) {
             Ok(count) if count > 0 => {

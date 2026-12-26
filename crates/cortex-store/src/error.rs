@@ -37,6 +37,15 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// Whether another writer held the database for longer than `busy_timeout`. Worth trying again.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+
     pub fn corrupt(msg: impl Into<String>) -> Self {
         StoreError::Corrupt(msg.into())
     }

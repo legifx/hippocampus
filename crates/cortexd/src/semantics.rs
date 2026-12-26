@@ -188,6 +188,8 @@ impl IdleEmbedder {
                 idle_secs = idle.as_secs(),
                 "embedding model released after idling; the index stays, the runtime's memory goes"
             );
+            drop(taken);
+            crate::embed_stage::release_free_memory();
             true
         } else {
             false
@@ -237,6 +239,84 @@ impl Embedder for IdleHandle {
     }
 }
 
+/// The cross-encoder, put down after idling like the embedder (D137).
+///
+/// Unlike [`IdleHandle`] it reloads in the call that needs it. Nobody waits for a rerank with a
+/// frame budget: a search has its results already and is sent the better order when it is ready,
+/// and `brain.ask` spends seconds on its decision model afterwards. Skipping it would cost the
+/// answer its order, and an agent asks once.
+struct IdleReranker {
+    inner: Mutex<Option<Arc<dyn Reranker>>>,
+    loader: Box<dyn Fn() -> cortex_embed::Result<Arc<dyn Reranker>> + Send + Sync>,
+    model: cortex_embed::ModelId,
+    backend: String,
+    max_batch: usize,
+    last_used: Mutex<Instant>,
+}
+
+impl IdleReranker {
+    fn new(
+        first: Arc<dyn Reranker>,
+        loader: impl Fn() -> cortex_embed::Result<Arc<dyn Reranker>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            model: first.model(),
+            backend: first.backend(),
+            max_batch: first.max_batch(),
+            inner: Mutex::new(Some(first)),
+            loader: Box::new(loader),
+            last_used: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn release_if_idle(&self, after: Duration) -> bool {
+        if after.is_zero() || self.last_used.lock().unwrap().elapsed() < after {
+            return false;
+        }
+        let released = self.inner.lock().unwrap().take().is_some();
+        if released {
+            tracing::info!("reranker released after idling");
+            crate::embed_stage::release_free_memory();
+        }
+        released
+    }
+}
+
+impl Reranker for IdleReranker {
+    fn model(&self) -> cortex_embed::ModelId {
+        self.model.clone()
+    }
+
+    fn score(&self, query: &str, passages: &[&str]) -> cortex_embed::Result<Vec<f32>> {
+        *self.last_used.lock().unwrap() = Instant::now();
+        let reranker = {
+            // Held while loading, so that two callers do not load it twice.
+            let mut inner = self.inner.lock().unwrap();
+            match &*inner {
+                Some(reranker) => Arc::clone(reranker),
+                None => {
+                    let started = Instant::now();
+                    let reranker = (self.loader)()?;
+                    tracing::info!(
+                        took_ms = started.elapsed().as_millis() as u64,
+                        "reranker back after idling"
+                    );
+                    Arc::clone(inner.insert(reranker))
+                }
+            }
+        };
+        reranker.score(query, passages)
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn backend(&self) -> String {
+        self.backend.clone()
+    }
+}
+
 pub struct Semantics {
     loaded: RwLock<Option<Loaded>>,
     /// The releasable embedder behind `loaded`, when there is one. `None` for the hashing
@@ -246,6 +326,8 @@ pub struct Semantics {
     /// second half-gigabyte download, it is useless without the first, and a machine that has
     /// one and not the other should get the half that works rather than neither.
     reranker: RwLock<Option<Arc<dyn Reranker>>>,
+    /// The same cross-encoder, by the handle that can release it.
+    idle_reranker: RwLock<Option<Arc<IdleReranker>>>,
     reranker_note: RwLock<Option<String>>,
     note: RwLock<Option<String>>,
     store: ModelStore,
@@ -261,6 +343,7 @@ impl Semantics {
             loaded: RwLock::new(None),
             idle: RwLock::new(None),
             reranker: RwLock::new(None),
+            idle_reranker: RwLock::new(None),
             reranker_note: RwLock::new(None),
             note: RwLock::new(None),
             store: ModelStore::new(state_dir),
@@ -295,6 +378,13 @@ impl Semantics {
             Some(idle) => idle.release_if_idle(after),
             None => false,
         }
+    }
+
+    /// Put the cross-encoder down once nobody has reranked for the same length of time (D137).
+    pub fn release_reranker_if_idle(&self) -> bool {
+        let after = Duration::from_secs(self.config.unload_after_idle_secs);
+        let idle = self.idle_reranker.read().unwrap().clone();
+        idle.is_some_and(|idle| idle.release_if_idle(after))
     }
 
     pub fn note(&self) -> Option<String> {
@@ -362,17 +452,19 @@ impl Semantics {
             "cuda" => Device::Cuda,
             _ => Device::Auto,
         };
-        match OnnxReranker::load(
-            &self.runtime_path(),
-            &self.store.reranker_dir(&RERANKER),
-            RERANKER,
-            device,
-            self.config.threads,
-            self.config.gpu_memory_mb,
-        ) {
+        let runtime = self.runtime_path();
+        let model_dir = self.store.reranker_dir(&RERANKER);
+        let (threads, gpu_memory_mb) = (self.config.threads, self.config.gpu_memory_mb);
+        let load = move || {
+            OnnxReranker::load(&runtime, &model_dir, RERANKER, device, threads, gpu_memory_mb)
+                .map(|reranker| Arc::new(reranker) as Arc<dyn Reranker>)
+        };
+        match load() {
             Ok(reranker) => {
                 let backend = reranker.backend();
-                *self.reranker.write().unwrap() = Some(Arc::new(reranker));
+                let idle = Arc::new(IdleReranker::new(reranker, load));
+                *self.idle_reranker.write().unwrap() = Some(Arc::clone(&idle));
+                *self.reranker.write().unwrap() = Some(idle);
                 *self.reranker_note.write().unwrap() = None;
                 Ok(backend)
             }

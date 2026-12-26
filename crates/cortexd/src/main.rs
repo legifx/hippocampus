@@ -236,7 +236,8 @@ fn main() -> Result<()> {
                 _ = tokio::signal::ctrl_c() => tracing::info!("interrupted"),
                 _ = sigterm.recv() => tracing::info!("terminated"),
             }
-            shutdown.notify_waiters();
+            // `notify_one`, because it is remembered: see `Daemon::shutdown`.
+            shutdown.notify_one();
         });
 
         server::serve(listener, daemon).await;

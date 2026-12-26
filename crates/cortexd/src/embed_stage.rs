@@ -29,11 +29,12 @@ use crate::activity::Activity;
 use crate::ingest::IngestState;
 use crate::semantics::{Loaded, Semantics};
 use cortex_core::config::Config;
+use cortex_core::ids::ChunkId;
 use cortex_embed::Input;
 use cortex_extract::snippet::{self, Location};
 use cortex_ingest::throttle;
 use cortex_store::embeddings::{ChunkToEmbed, EmbeddingWrite, ModelRef};
-use cortex_store::Store;
+use cortex_store::{Store, StoreError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,18 +49,25 @@ const CLAIM: usize = 64;
 /// agent that is waiting, and a large claim would only add latency to the first one.
 const MEMORY_CLAIM: usize = 32;
 
-/// How often the usearch index is written out while a backlog drains.
-///
-/// The index is derived, so losing it costs a rebuild rather than data — but a rebuild of a
-/// hundred thousand vectors is minutes, and saving is cheap. Every few thousand vectors is the
-/// balance.
+/// While a backlog drains, the index gets its upkeep after this many embeddings or this much
+/// time, whichever comes first. Time as well, because on a throttled machine four thousand
+/// embeddings are hours, and the vectors of a deleted directory crowd the search until then.
 const SAVE_EVERY: usize = 4096;
+const UPKEEP_EVERY: Duration = Duration::from_secs(300);
+
+/// How often the whole index is compared with the table. In between, a settled pass looks only at
+/// chunks newer than the last one it saw, because the comparison reads every chunk there is.
+const RECONCILE_EVERY: Duration = Duration::from_secs(1800);
 
 const QUEUE_EMPTY_POLL: Duration = Duration::from_secs(2);
 const MAX_QUEUE_POLL: Duration = Duration::from_secs(60);
 const SLEEP_GRANULARITY: Duration = Duration::from_millis(250);
-/// Dead chunk ids taken per round when clearing orphan vectors.
-const DEAD_CLAIM: usize = 4096;
+/// Dead chunk ids taken per round when clearing orphan vectors. Each round saves the delta, so it
+/// is large enough that removing a big directory takes a handful of them.
+const DEAD_CLAIM: usize = 65_536;
+
+/// Vectors read back from the table at once when the index is repaired.
+const REPAIR_CLAIM: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct EmbedStats {
@@ -82,6 +90,23 @@ pub struct Embedding {
     activity: Arc<Activity>,
     stats: Arc<EmbedStats>,
     config: Config,
+}
+
+/// What the last settled pass knew about the index, so that the next one can be cheap.
+#[derive(Default)]
+struct Settled {
+    /// When index and table were last compared in full.
+    compared_at: Option<Instant>,
+    /// The highest chunk id that comparison or a later pass has seen.
+    seen_to: i64,
+    /// When the upkeep last ran.
+    kept_at: Option<Instant>,
+}
+
+impl Settled {
+    fn upkeep_is_due(&self) -> bool {
+        self.kept_at.is_none_or(|at| at.elapsed() >= UPKEEP_EVERY)
+    }
 }
 
 /// One pass's view of the model: the embedder, its index, and the identity both are stored
@@ -138,9 +163,16 @@ impl Embedding {
         // Where the walk through the queue stands, and what this sweep has embedded so far (D131).
         let mut cursor = 0i64;
         let mut sweep_embedded = 0usize;
+        let mut settled = Settled::default();
 
         while !self.state.stop_requested() {
+            // Not only when settled: the cross-encoder is used by searches, not by this stage, so
+            // a long backlog is no reason to keep it.
+            self.semantics.release_reranker_if_idle();
+
             if self.state.is_paused() {
+                // A pause is the longest idle there is.
+                self.semantics.release_embedder_if_idle();
                 self.sleep(QUEUE_EMPTY_POLL);
                 continue;
             }
@@ -174,6 +206,7 @@ impl Embedding {
             let generation = self.state.work_generation();
             if generation != seen_generation {
                 settled_at = None;
+                settled = Settled::default();
                 seen_generation = generation;
             }
             let watermark = self.store.chunk_watermark().ok();
@@ -186,6 +219,13 @@ impl Embedding {
                 self.sleep(idle_wait);
                 idle_wait = (idle_wait * 2).min(MAX_QUEUE_POLL);
                 continue;
+            }
+
+            // Before the claim and not after it. With somebody at the machine one claim is minutes of
+            // resting, and until then every search wades through the vectors of deleted chunks.
+            if settled.upkeep_is_due() {
+                self.settle(&session, &mut settled, watermark);
+                since_save = 0;
             }
 
             let started = Instant::now();
@@ -217,6 +257,10 @@ impl Embedding {
                 sweep_embedded = 0;
                 if fruitless {
                     settled_at = watermark;
+                    // The queue is not empty and never will be: one unreadable chunk is enough.
+                    // The index needs its upkeep all the same. Without this, no vector was
+                    // dropped and nothing was compared for days at a time (D137).
+                    self.settle(&session, &mut settled, watermark);
                     self.sleep(idle_wait);
                     idle_wait = (idle_wait * 2).min(MAX_QUEUE_POLL);
                 }
@@ -233,24 +277,8 @@ impl Embedding {
                     continue;
                 }
                 settled_at = watermark;
-                // Chunks that were deleted since the last pass still have vectors here; take
-                // them out before the count below is compared, or the comparison fails by
-                // exactly the number of files edited and the whole index is rebuilt for it.
-                self.drop_dead_vectors(&session);
-                // Nothing left to compute does not mean everything is findable. The ANN index
-                // keys by chunk id while the vectors key by content, so re-deriving chunks —
-                // which is what `--rebuild-index` does — leaves the table complete and the index
-                // empty. Checking here is what makes that self-healing, and it is the same path
-                // that rebuilds the index when its file is deleted (Definition of Done §8).
-                self.reconcile_index(&session);
-                self.reconcile_memory_index(&session);
+                self.settle(&session, &mut settled, watermark);
                 if !self.stats.caught_up.swap(true, Ordering::Relaxed) {
-                    // Nothing left to add, so the index goes back to being a mapping: its pages
-                    // become file-backed and the daemon stops holding a hundred megabytes of
-                    // heap it will never write to again.
-                    if let Err(e) = session.loaded.vectors.demote() {
-                        tracing::warn!(error = %e, "could not map the vector index");
-                    }
                     tracing::info!(
                         vectors = session.loaded.vectors.len(),
                         "embedding caught up with the corpus"
@@ -285,13 +313,13 @@ impl Embedding {
             }
             since_save += embedded;
             if since_save >= SAVE_EVERY {
-                self.save_index(&session);
+                self.settle(&session, &mut settled, watermark);
                 since_save = 0;
             }
         }
 
-        // Whatever was learned since the last save is worth keeping; the alternative is
-        // recomputing it from the table on the next start for no reason.
+        // Whatever was learned since the last save is worth keeping. This writes the delta and not
+        // the whole index, because a shutdown does not wait for a gigabyte.
         if let Some(session) = self.session() {
             self.save_index(&session);
         }
@@ -398,12 +426,83 @@ impl Embedding {
         embedded
     }
 
-    /// Remove the vectors of chunks the extraction stage has deleted (0009 migration).
+    /// The upkeep of the index: when there is nothing left to embed, and now and then before.
     ///
-    /// Before this existed, a re-extracted file left one orphan vector per deleted chunk, the
-    /// reconcile below saw `present > expected` and rebuilt the index from the table — twelve
-    /// seconds on the reference machine, on every idle pass after any edit, for ever.
+    /// Nothing left to compute does not mean everything is findable. The ANN index keys by chunk
+    /// id while the vectors key by content, so a chunk whose text is already known — a copied
+    /// file, an unchanged paragraph of an edited one, everything after `--rebuild-index` — never
+    /// enters the embedding queue and has to be added here.
+    fn settle(&self, session: &Session, settled: &mut Settled, watermark: Option<(i64, i64)>) {
+        // Everything here can wait for the next start, and a shutdown cannot wait for it.
+        let Some((_, newest)) = watermark.filter(|_| !self.state.stop_requested()) else {
+            return;
+        };
+        settled.kept_at = Some(Instant::now());
+        // A few hundred of them, and somebody is waiting to be reminded: every time.
+        self.reconcile_memory_index(session);
+        // Before the comparison, or the vectors of deleted chunks would be counted as drift.
+        self.drop_dead_vectors(session);
+
+        let due = settled
+            .compared_at
+            .is_none_or(|at| at.elapsed() >= RECONCILE_EVERY);
+        if due {
+            self.reconcile_index(session);
+            settled.compared_at = Some(Instant::now());
+        } else if newest > settled.seen_to {
+            match self
+                .store
+                .indexable_vector_ids_after(session.reference(), settled.seen_to)
+            {
+                Ok(mut ids) => {
+                    ids.retain(|chunk| !session.loaded.vectors.contains(*chunk));
+                    self.add_from_store(session, &ids);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not list new chunks");
+                    return;
+                }
+            }
+        }
+        if self.state.stop_requested() {
+            return;
+        }
+        settled.seen_to = newest;
+        self.tidy(session);
+    }
+
+    /// Save what changed, and fold it into the base file when there is enough of it.
+    ///
+    /// True if that took a rebuild, which leaves nothing to add: it reads everything the store has.
+    fn tidy(&self, session: &Session) -> bool {
+        let vectors = &session.loaded.vectors;
+        let rebuild = vectors.wants_rebuilding();
+        if rebuild {
+            self.rebuild_index(session);
+        } else if vectors.wants_folding() {
+            let started = Instant::now();
+            let changes = vectors.pending();
+            match vectors.fold() {
+                Ok(()) => tracing::info!(
+                    changes,
+                    vectors = vectors.len(),
+                    took_ms = started.elapsed().as_millis() as u64,
+                    "vector index folded"
+                ),
+                Err(e) => tracing::warn!(error = %e, "could not fold the vector index"),
+            }
+            release_free_memory();
+        }
+        self.save_index(session);
+        rebuild
+    }
+
+    /// Take the vectors of deleted chunks out of the index.
+    ///
+    /// The note about a dead chunk is kept until the index has been saved without its vector, so a
+    /// crash in between repeats the work instead of losing it.
     fn drop_dead_vectors(&self, session: &Session) {
+        let vectors = &session.loaded.vectors;
         loop {
             let dead = match self.store.dead_chunks(DEAD_CLAIM) {
                 Ok(dead) => dead,
@@ -415,33 +514,107 @@ impl Embedding {
             if dead.is_empty() {
                 return;
             }
-            // An id a live chunk has taken over is left alone: its vector is the new chunk's,
-            // written by `run_batch` over the old one under the same key.
-            let gone = dead
+
+            // SQLite hands the highest ids out again, so a dead id may belong to a live chunk by
+            // now. Its vector is the new chunk's if there is one, and nobody's until then.
+            let reused: Vec<ChunkId> = dead
                 .iter()
-                .filter(|(_, reused)| !reused)
-                .map(|(chunk, _)| *chunk);
-            let removed = session.loaded.vectors.remove_many(gone).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "could not remove dead vectors");
-                0
+                .filter(|(_, reused)| *reused)
+                .map(|(chunk, _)| *chunk)
+                .collect();
+            let all: Vec<ChunkId> = dead.iter().map(|(chunk, _)| *chunk).collect();
+            let result = vectors.remove_many(all.iter().copied()).and_then(|removed| {
+                for ids in reused.chunks(REPAIR_CLAIM) {
+                    let current = self.store.vectors_for_chunks(session.reference(), ids)?;
+                    vectors.add_many(current.iter().map(|(id, v)| (*id, v.as_slice())))?;
+                }
+                vectors.save()?;
+                self.store.forget_dead_chunks(&all)?;
+                Ok(removed)
             });
-            let all: Vec<cortex_core::ids::ChunkId> = dead.iter().map(|(chunk, _)| *chunk).collect();
-            if let Err(e) = self.store.forget_dead_chunks(&all) {
-                tracing::warn!(error = %e, "could not clear the dead chunk list");
-                return;
+            match result {
+                Ok(removed) => tracing::debug!(dead = dead.len(), removed, "dead vectors dropped"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not drop dead vectors");
+                    return;
+                }
             }
-            tracing::debug!(dead = dead.len(), removed, "dead vectors dropped");
             if dead.len() < DEAD_CLAIM {
                 return;
             }
         }
     }
 
-    /// Make the ANN index agree with the table, refilling it if it does not.
+    /// Make the ANN index agree with the table.
     ///
-    /// Cheap in the normal case: one count against one number already in memory. Expensive
-    /// exactly when it needs to be.
+    /// Repairs what differs. This used to rebuild the whole index whenever the two counts were
+    /// not equal, which on a corpus of 1.6 million vectors was eleven minutes and gigabytes of
+    /// heap for a single missing one (D137).
     fn reconcile_index(&self, session: &Session) {
+        if self.state.stop_requested() {
+            return;
+        }
+        let vectors = &session.loaded.vectors;
+        let expected = match self.store.indexable_vector_ids_after(session.reference(), 0) {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not list indexable vectors");
+                return;
+            }
+        };
+        let ceiling = self.store.chunk_watermark().map_or(0, |(_, newest)| newest);
+        let drift = vectors.drift(&expected, ceiling);
+        if drift.is_none() {
+            return;
+        }
+
+        tracing::info!(
+            expected = expected.len(),
+            missing = drift.missing.len(),
+            orphans = drift.orphans.len(),
+            unaccounted = drift.unaccounted,
+            "the vector index has drifted from the store"
+        );
+        // Past half, starting again is less work than repairing, and leaves a smaller file.
+        let changes = drift.missing.len() + drift.orphans.len();
+        if drift.unaccounted > 0 || changes > expected.len() / 2 || vectors.wants_rebuilding() {
+            self.rebuild_index(session);
+            return;
+        }
+        if let Err(e) = vectors.remove_many(drift.orphans) {
+            tracing::warn!(error = %e, "could not remove orphan vectors");
+        }
+        self.add_from_store(session, &drift.missing);
+    }
+
+    /// Put the stored vectors of these chunks into the index, without the model.
+    fn add_from_store(&self, session: &Session, chunks: &[ChunkId]) {
+        for ids in chunks.chunks(REPAIR_CLAIM) {
+            if self.state.stop_requested() {
+                return;
+            }
+            let added = self
+                .store
+                .vectors_for_chunks(session.reference(), ids)
+                .and_then(|found| {
+                    session
+                        .loaded
+                        .vectors
+                        .add_many(found.iter().map(|(id, v)| (*id, v.as_slice())))
+                });
+            if let Err(e) = added {
+                tracing::warn!(error = %e, "could not add stored vectors to the index");
+                return;
+            }
+            if session.loaded.vectors.wants_folding() && self.tidy(session) {
+                return;
+            }
+        }
+    }
+
+    /// Write the index anew from the table. Searches use the old one until it is done.
+    fn rebuild_index(&self, session: &Session) {
+        let started = Instant::now();
         let expected = match self.store.indexable_vector_count(session.reference()) {
             Ok(count) => count,
             Err(e) => {
@@ -449,54 +622,29 @@ impl Embedding {
                 return;
             }
         };
-        if expected == session.loaded.vectors.len() {
-            return;
-        }
-
-        tracing::info!(
-            expected,
-            present = session.loaded.vectors.len(),
-            "rebuilding the vector index from the store"
-        );
-        if let Err(e) = session.loaded.vectors.clear() {
-            tracing::warn!(error = %e, "could not clear the vector index");
-            return;
-        }
-
-        let mut batch: Vec<(cortex_core::ids::ChunkId, Vec<f32>)> = Vec::with_capacity(1024);
-        let mut added = 0usize;
-        let flush = |batch: &mut Vec<(cortex_core::ids::ChunkId, Vec<f32>)>| {
-            if batch.is_empty() {
-                return;
-            }
-            if let Err(e) = session
-                .loaded
-                .vectors
-                .add_many(batch.iter().map(|(id, v)| (*id, v.as_slice())))
-            {
-                tracing::warn!(error = %e, "could not refill the vector index");
-            }
-            batch.clear();
-        };
-
-        let result = self
-            .store
-            .for_each_indexable_vector(session.reference(), |chunk, vector| {
-                batch.push((chunk, vector.to_vec()));
-                added += 1;
-                if batch.len() == 1024 {
-                    flush(&mut batch);
-                }
-            });
-        flush(&mut batch);
-
+        tracing::info!(expected, "rebuilding the vector index from the store");
+        let result = session.loaded.vectors.rebuild(expected, |sink| {
+            self.store
+                .for_each_indexable_vector(session.reference(), |chunk, vector| {
+                    if self.state.stop_requested() {
+                        return Err(StoreError::corrupt("the daemon is stopping"));
+                    }
+                    sink(chunk, vector)
+                })?;
+            Ok(())
+        });
         match result {
-            Ok(_) => {
-                self.save_index(session);
-                tracing::info!(vectors = added, "vector index rebuilt without the model");
+            Ok(vectors) => tracing::info!(
+                vectors,
+                took_ms = started.elapsed().as_millis() as u64,
+                "vector index rebuilt without the model"
+            ),
+            Err(_) if self.state.stop_requested() => {
+                tracing::info!("vector index rebuild abandoned; the next start does it");
             }
-            Err(e) => tracing::warn!(error = %e, "could not read embeddings back"),
+            Err(e) => tracing::warn!(error = %e, "could not rebuild the vector index"),
         }
+        release_free_memory();
     }
 
     fn save_index(&self, session: &Session) {
@@ -606,38 +754,14 @@ impl Embedding {
             present = session.loaded.memory_vectors.len(),
             "rebuilding the memory vector index from the store"
         );
-        if let Err(e) = session.loaded.memory_vectors.clear() {
-            tracing::warn!(error = %e, "could not clear the memory vector index");
-            return;
-        }
-        let mut batch: Vec<(cortex_core::ids::ChunkId, Vec<f32>)> = Vec::with_capacity(256);
-        let mut added = 0usize;
-        let flush = |batch: &mut Vec<(cortex_core::ids::ChunkId, Vec<f32>)>| {
-            if batch.is_empty() {
-                return;
-            }
-            if let Err(e) = session
-                .loaded
-                .memory_vectors
-                .add_many(batch.iter().map(|(id, v)| (*id, v.as_slice())))
-            {
-                tracing::warn!(error = %e, "could not refill the memory vector index");
-            }
-            batch.clear();
-        };
-        let result =
+        let result = session.loaded.memory_vectors.rebuild(expected, |sink| {
             self.store
-                .for_each_indexable_memory_vector(session.reference(), |chunk, vector| {
-                    batch.push((chunk, vector.to_vec()));
-                    added += 1;
-                    if batch.len() == 256 {
-                        flush(&mut batch);
-                    }
-                });
-        flush(&mut batch);
+                .for_each_indexable_memory_vector(session.reference(), sink)?;
+            Ok(())
+        });
         match result {
-            Ok(_) => tracing::info!(vectors = added, "memory vector index rebuilt"),
-            Err(e) => tracing::warn!(error = %e, "could not read memory embeddings back"),
+            Ok(vectors) => tracing::info!(vectors, "memory vector index rebuilt"),
+            Err(e) => tracing::warn!(error = %e, "could not rebuild the memory vector index"),
         }
     }
 
@@ -669,6 +793,18 @@ impl Embedding {
             let remaining = deadline.saturating_duration_since(Instant::now());
             std::thread::sleep(remaining.min(SLEEP_GRANULARITY));
         }
+    }
+}
+
+/// Hand freed heap back to the system.
+///
+/// glibc keeps what is freed for the next allocation, and after a rebuild or a released model that
+/// is hundreds of megabytes nobody is going to ask for again.
+pub(crate) fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointer and may be called from any thread at any time.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -1175,6 +1311,140 @@ mod tests {
             1,
             "the index must be refilled from the table, without the model"
         );
+    }
+
+    /// The settled pass as `run` calls it.
+    fn settle(harness: &Harness, settled: &mut Settled) {
+        let stage = harness.stage();
+        let session = stage.session().unwrap();
+        stage.settle(&session, settled, harness.store.chunk_watermark().ok());
+    }
+
+    #[test]
+    fn a_small_drift_is_repaired_and_not_rebuilt() {
+        // Seen live: expected 1583271, present 1583270, and eleven minutes of rebuilding.
+        let harness = Harness::new();
+        for i in 0..10 {
+            harness.add(&format!("datei{i}.txt"), &format!("Inhalt Nummer {i}\n"));
+        }
+        harness.drain();
+        let mut settled = Settled::default();
+        settle(&harness, &mut settled);
+        assert!(harness.vectors().is_mapped());
+
+        let ids = harness
+            .store
+            .indexable_vector_ids_after(harness.model_ref(), 0)
+            .unwrap();
+        harness.vectors().remove(ids[4]).unwrap();
+        harness.vectors().add(ChunkId(3), &[1.0; cortex_embed::hashing::DIM]).unwrap();
+        let orphan = ChunkId(ids.last().unwrap().0 + 5);
+        harness.vectors().add(orphan, &[1.0; cortex_embed::hashing::DIM]).unwrap();
+
+        let stage = harness.stage();
+        let session = stage.session().unwrap();
+        let drift = harness.vectors().drift(&ids, orphan.0);
+        assert_eq!((drift.missing.len(), drift.orphans.len()), (1, 1));
+        harness.vectors().remove(orphan).unwrap();
+        stage.reconcile_index(&session);
+
+        assert_eq!(harness.vectors().len(), 10);
+        assert!(harness.vectors().contains(ids[4]));
+        assert!(harness.vectors().pending() > 0, "a rebuild would have left nothing pending");
+    }
+
+    #[test]
+    fn a_copied_file_becomes_findable_without_a_full_comparison() {
+        // Its text is already embedded, so it never enters the embedding queue.
+        let harness = Harness::new();
+        harness.add("original.txt", "Ein Absatz über Zwiebelkuchen.\n");
+        harness.drain();
+        let mut settled = Settled::default();
+        settle(&harness, &mut settled);
+        let compared_at = settled.compared_at;
+
+        harness.add("kopie.txt", "Ein Absatz über Zwiebelkuchen.\n");
+        harness.drain();
+        assert_eq!(harness.vectors().len(), 1, "the fixture is wrong: the copy was embedded");
+        settle(&harness, &mut settled);
+        assert_eq!(harness.vectors().len(), 2);
+        assert_eq!(settled.compared_at, compared_at, "the whole index was compared for one file");
+    }
+
+    #[test]
+    fn a_reused_chunk_id_gets_the_new_chunks_vector() {
+        // The highest id is handed out again. If the text behind it is already known, nothing
+        // embeds it, and the index would go on answering with the deleted chunk's vector.
+        let harness = Harness::new();
+        harness.add("bleibt.txt", "Ein Absatz über Zwiebelkuchen.\n");
+        harness.add("geht.txt", "Etwas ganz anderes über Blickachsen.\n");
+        harness.drain();
+        let mut settled = Settled::default();
+        settle(&harness, &mut settled);
+
+        harness.add("geht.txt", "Ein Absatz über Zwiebelkuchen.\n");
+        harness.drain();
+        settle(&harness, &mut settled);
+
+        let ids = harness
+            .store
+            .indexable_vector_ids_after(harness.model_ref(), 0)
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        let stored = harness.store.vectors_for_chunks(harness.model_ref(), &ids).unwrap();
+        let hits = harness.vectors().search(&stored[0].1, 2).unwrap();
+        assert!(
+            hits.len() == 2 && hits.iter().all(|hit| hit.similarity > 0.99),
+            "both chunks hold the same text: {hits:?}"
+        );
+        assert!(harness.store.dead_chunks(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_chunk_does_not_stop_the_upkeep() {
+        // One chunk that can never be embedded kept the queue from being empty, and with it every
+        // removal and comparison from happening.
+        let harness = Harness::new();
+        for i in 0..4 {
+            harness.add(&format!("datei{i}.txt"), &format!("Inhalt Nummer {i}\n"));
+        }
+        let gone = harness.add("weg.txt", "Diese Datei verschwindet gleich.\n");
+        std::fs::remove_file(gone).unwrap();
+        harness.drain();
+        harness.add("datei0.txt", "Ganz neuer Inhalt.\n");
+        assert!(!harness.store.dead_chunks(10).unwrap().is_empty());
+
+        let stage = harness.stage();
+        let store = harness.store.clone();
+        let state = harness.state.clone();
+        let running = std::thread::spawn(move || stage.run());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !store.dead_chunks(10).unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        state.stop();
+        running.join().unwrap();
+        assert!(store.dead_chunks(10).unwrap().is_empty(), "the note was never worked off");
+    }
+
+    #[test]
+    fn a_shutdown_does_not_wait_for_a_rebuild() {
+        let harness = Harness::new();
+        for i in 0..5 {
+            harness.add(&format!("datei{i}.txt"), &format!("Inhalt Nummer {i}\n"));
+        }
+        harness.drain();
+        harness.vectors().save().unwrap();
+        let stage = harness.stage();
+        let session = stage.session().unwrap();
+        harness.vectors().remove(ChunkId(1)).unwrap();
+
+        harness.state.stop();
+        stage.rebuild_index(&session);
+        assert_eq!(harness.vectors().len(), 4, "the rebuild went through");
+        let mut settled = Settled::default();
+        settle(&harness, &mut settled);
+        assert_eq!(harness.vectors().len(), 4, "the upkeep ran");
     }
 
     #[test]
