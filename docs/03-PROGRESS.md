@@ -1187,7 +1187,7 @@ it held was copies: git worktrees, training data, caches. All of it is in D137, 
   meanwhile. It happens after a large exclusion and not in daily use.
 - Git worktrees belong under a directory with a `.brainignore`. Each one is a full copy of a repository,
   and semantic search returned the same file once per copy.
-- The installed daemon was built from D134 plus D137. D135 and D136 are on `master` and still wait for
+- The installed daemon was built from the local branch `deploy-d134-memory`: D134 plus D137. D135 and D136 are on `master` and still wait for
   their measurement (see below).
 - The first start after a large exclusion has to be watched. Three faults showed only on the live store
   and not on a copy: a removal that starved every other writer, a walk that stopped at `lost+found`,
