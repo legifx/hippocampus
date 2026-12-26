@@ -72,6 +72,28 @@ pub struct MemoryChunkToEmbed {
     pub hash: String,
 }
 
+/// Every file chunk's vector, in chunk order.
+///
+/// `CROSS JOIN` is SQLite's way of fixing the order of the tables, and it is the point of the
+/// statement. Left to choose, the planner starts from `embeddings`, reads every vector there is and
+/// sorts them, and with `temp_store = MEMORY` the sorter is heap: over a gigabyte of it for the
+/// 780 000 vectors of one rebuild (D137).
+const EVERY_FILE_VECTOR: &str = "SELECT c.id, e.dim, e.vector
+     FROM chunks c
+     CROSS JOIN nodes n ON n.id = c.node_id
+     CROSS JOIN embeddings e
+         ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2
+     WHERE n.path IS NOT NULL
+     ORDER BY c.id";
+
+/// Every memory's vector. Starting from the memories, of which there are hundreds: starting from
+/// `embeddings`, this read all 1.2 million vectors from disk to find 908.
+const EVERY_MEMORY_VECTOR: &str = "SELECT c.id, e.dim, e.vector
+     FROM memories m
+     CROSS JOIN chunks c ON c.node_id = m.node_id
+     CROSS JOIN embeddings e
+         ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2";
+
 /// Encode a vector for storage. Little-endian `f32`, no header.
 ///
 /// The dimension is a column, so the blob needs no length prefix; a mismatch between the two is
@@ -276,8 +298,8 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id FROM chunks c
-             JOIN nodes n ON n.id = c.node_id
-             JOIN embeddings e
+             CROSS JOIN nodes n ON n.id = c.node_id
+             CROSS JOIN embeddings e
                  ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2
              WHERE c.id > ?3 AND n.path IS NOT NULL
              ORDER BY c.id",
@@ -316,7 +338,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Every chunk that has a vector, with the vector, handed to `f` one at a time.
+    /// Every chunk that has a vector, with the vector, handed to `f` one at a time. An error from
+    /// `f` ends it.
     ///
     /// Joined back to `chunks` rather than read straight from `embeddings`, because the vector
     /// index points at chunks: one vector can serve several identical chunks, and every one of
@@ -324,17 +347,10 @@ impl Store {
     pub fn for_each_indexable_vector(
         &self,
         model: ModelRef<'_>,
-        mut f: impl FnMut(ChunkId, &[f32]),
+        mut f: impl FnMut(ChunkId, &[f32]) -> Result<()>,
     ) -> Result<usize> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT c.id, e.dim, e.vector
-             FROM chunks c
-             JOIN nodes n ON n.id = c.node_id
-             JOIN embeddings e ON e.chunk_hash = c.hash
-             WHERE e.model_id = ?1 AND e.model_version = ?2 AND n.path IS NOT NULL
-             ORDER BY c.id",
-        )?;
+        let mut stmt = conn.prepare(EVERY_FILE_VECTOR)?;
         let mut rows = stmt.query(params![model.id, model.version])?;
 
         let mut count = 0;
@@ -343,7 +359,7 @@ impl Store {
             let dim: i64 = row.get(1)?;
             let blob: Vec<u8> = row.get(2)?;
             let vector = decode_vector(&blob, dim as usize)?;
-            f(chunk, &vector);
+            f(chunk, &vector)?;
             count += 1;
         }
         Ok(count)
@@ -362,8 +378,8 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id, m.node_id, m.text, c.hash
-             FROM chunks c
-             JOIN memories m ON m.node_id = c.node_id
+             FROM memories m
+             CROSS JOIN chunks c ON c.node_id = m.node_id
              LEFT JOIN embeddings e
                  ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2
              WHERE e.chunk_hash IS NULL
@@ -387,10 +403,10 @@ impl Store {
     pub fn indexable_memory_vector_count(&self, model: ModelRef<'_>) -> Result<usize> {
         let conn = self.conn();
         let count: i64 = conn.query_row(
-            "SELECT count(*) FROM chunks c
-             JOIN memories m ON m.node_id = c.node_id
-             JOIN embeddings e ON e.chunk_hash = c.hash
-             WHERE e.model_id = ?1 AND e.model_version = ?2",
+            "SELECT count(*) FROM memories m
+             CROSS JOIN chunks c ON c.node_id = m.node_id
+             CROSS JOIN embeddings e
+                 ON e.chunk_hash = c.hash AND e.model_id = ?1 AND e.model_version = ?2",
             params![model.id, model.version],
             |r| r.get(0),
         )?;
@@ -401,17 +417,10 @@ impl Store {
     pub fn for_each_indexable_memory_vector(
         &self,
         model: ModelRef<'_>,
-        mut f: impl FnMut(ChunkId, &[f32]),
+        mut f: impl FnMut(ChunkId, &[f32]) -> Result<()>,
     ) -> Result<usize> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT c.id, e.dim, e.vector
-             FROM chunks c
-             JOIN memories m ON m.node_id = c.node_id
-             JOIN embeddings e ON e.chunk_hash = c.hash
-             WHERE e.model_id = ?1 AND e.model_version = ?2
-             ORDER BY c.id",
-        )?;
+        let mut stmt = conn.prepare(EVERY_MEMORY_VECTOR)?;
         let mut rows = stmt.query(params![model.id, model.version])?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
@@ -419,7 +428,7 @@ impl Store {
             let dim: i64 = row.get(1)?;
             let blob: Vec<u8> = row.get(2)?;
             let vector = decode_vector(&blob, dim as usize)?;
-            f(chunk, &vector);
+            f(chunk, &vector)?;
             count += 1;
         }
         Ok(count)
@@ -571,6 +580,23 @@ mod tests {
     }
 
     #[test]
+    fn vectors_are_read_in_order_and_never_sorted() {
+        // A sort holds every vector in memory at once.
+        let store = Store::open_in_memory().unwrap();
+        for (sql, first) in [(EVERY_FILE_VECTOR, "c"), (EVERY_MEMORY_VECTOR, "m")] {
+            let conn = store.conn();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params!["m", "1"], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(plan[0].starts_with(&format!("SCAN {first}")), "{plan:?}");
+            assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
+        }
+    }
+
+    #[test]
     fn a_vector_survives_the_round_trip_exactly() {
         // f32 in, f32 out, bit for bit. Anything lossy here would make the usearch index
         // impossible to rebuild identically, which is a Definition-of-Done item.
@@ -599,7 +625,10 @@ mod tests {
 
         let mut seen = Vec::new();
         store
-            .for_each_indexable_vector(MODEL, |id, v| seen.push((id, v.to_vec())))
+            .for_each_indexable_vector(MODEL, |id, v| {
+                seen.push((id, v.to_vec()));
+                Ok(())
+            })
             .unwrap();
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].1, vec![0.0, 0.0, 0.0, 1.0]);
@@ -707,7 +736,7 @@ mod tests {
         // `--rebuild-index` affordable (migration 0003).
         assert_eq!(store.embedding_count(MODEL).unwrap(), 1);
         assert_eq!(
-            store.for_each_indexable_vector(MODEL, |_, _| {}).unwrap(),
+            store.for_each_indexable_vector(MODEL, |_, _| Ok(())).unwrap(),
             0,
             "but nothing points at it any more, so nothing can be found through it"
         );
@@ -770,7 +799,7 @@ mod tests {
             "the second chunk must be covered by the first one's vector"
         );
         assert_eq!(
-            store.for_each_indexable_vector(MODEL, |_, _| {}).unwrap(),
+            store.for_each_indexable_vector(MODEL, |_, _| Ok(())).unwrap(),
             2,
             "and both must still be findable through the index"
         );

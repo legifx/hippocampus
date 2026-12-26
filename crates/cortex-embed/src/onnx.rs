@@ -381,6 +381,11 @@ fn build_session(
         let mut builder = Session::builder()
             .map_err(inference)?
             .with_intra_threads(threads)
+            .map_err(inference)?
+            // The arena keeps every size it has ever been asked for, and batches of text come in
+            // many. Measured on e5-small with four threads: 1644 MB with it and 793 without, for a
+            // fifth of the throughput (7.9 against 6.3 passages a second) (D137).
+            .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
             .map_err(inference)?;
         let session = builder.commit_from_file(model).map_err(inference)?;
         let mut backend = format!("onnx, cpu ({threads} threads)");

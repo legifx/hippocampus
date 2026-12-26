@@ -169,8 +169,16 @@ impl Watcher {
         let mut queue = vec![root.to_path_buf()];
 
         while let Some(dir) = queue.pop() {
-            if self.watch_dir(&dir)? {
-                added += 1;
+            match self.watch_dir(&dir) {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                // One directory somebody else owns, such as the `lost+found` at the top of a
+                // partition, used to leave the whole root unwatched (D137).
+                Err(e) if dir != root => {
+                    tracing::debug!(error = %e, "leaving a directory unwatched");
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
 
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -471,6 +479,23 @@ mod tests {
         assert_eq!(health.watched_dirs, 5, "the budget must be a hard cap");
         assert!(health.degraded, "exceeding the budget must be reported");
         assert!(health.unwatched > 0);
+    }
+
+    #[test]
+    fn a_directory_that_may_not_be_read_does_not_stop_the_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "lost+found", "z"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let closed = dir.path().join("lost+found");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_ok() {
+            return; // Root reads everything.
+        }
+
+        let mut watcher = Watcher::new(100).unwrap();
+        assert_eq!(watcher.watch_tree(dir.path()).unwrap(), 3, "the root, `a` and `z`");
     }
 
     #[test]

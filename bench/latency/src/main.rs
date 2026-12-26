@@ -332,11 +332,14 @@ fn main() {
                 v
             })
             .collect();
+        // Mapped, as the daemon has it: the gate is about searching the file and not the heap.
+        vectors.fold().unwrap();
         println!(
-            "  {} vectors, {:.1?}, {:.1} MiB resident",
+            "  {} vectors, {:.1?}, {:.1} MiB in the mapped file",
             vectors.len(),
             built.elapsed(),
-            vectors.memory_bytes() as f64 / (1024.0 * 1024.0)
+            std::fs::metadata(db_path.with_extension("bench.usearch")).unwrap().len() as f64
+                / (1024.0 * 1024.0)
         );
 
         let probes: Vec<usize> = (0..20).map(|i| i * (vector_count / 20).max(1) % vector_count).collect();

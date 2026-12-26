@@ -34,7 +34,7 @@ use cortex_embed::Input;
 use cortex_extract::snippet::{self, Location};
 use cortex_ingest::throttle;
 use cortex_store::embeddings::{ChunkToEmbed, EmbeddingWrite, ModelRef};
-use cortex_store::Store;
+use cortex_store::{Store, StoreError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,9 +49,11 @@ const CLAIM: usize = 64;
 /// agent that is waiting, and a large claim would only add latency to the first one.
 const MEMORY_CLAIM: usize = 32;
 
-/// How often the vector index is tidied while a backlog drains: vectors of deleted chunks
-/// dropped, changes saved, and folded into the base file if there are enough of them.
+/// While a backlog drains, the index gets its upkeep after this many embeddings or this much
+/// time, whichever comes first. Time as well, because on a throttled machine four thousand
+/// embeddings are hours, and the vectors of a deleted directory crowd the search until then.
 const SAVE_EVERY: usize = 4096;
+const UPKEEP_EVERY: Duration = Duration::from_secs(300);
 
 /// How often the whole index is compared with the table. In between, a settled pass looks only at
 /// chunks newer than the last one it saw, because the comparison reads every chunk there is.
@@ -97,6 +99,14 @@ struct Settled {
     compared_at: Option<Instant>,
     /// The highest chunk id that comparison or a later pass has seen.
     seen_to: i64,
+    /// When the upkeep last ran.
+    kept_at: Option<Instant>,
+}
+
+impl Settled {
+    fn upkeep_is_due(&self) -> bool {
+        self.kept_at.is_none_or(|at| at.elapsed() >= UPKEEP_EVERY)
+    }
 }
 
 /// One pass's view of the model: the embedder, its index, and the identity both are stored
@@ -161,6 +171,8 @@ impl Embedding {
             self.semantics.release_reranker_if_idle();
 
             if self.state.is_paused() {
+                // A pause is the longest idle there is.
+                self.semantics.release_embedder_if_idle();
                 self.sleep(QUEUE_EMPTY_POLL);
                 continue;
             }
@@ -207,6 +219,13 @@ impl Embedding {
                 self.sleep(idle_wait);
                 idle_wait = (idle_wait * 2).min(MAX_QUEUE_POLL);
                 continue;
+            }
+
+            // Before the claim and not after it. With somebody at the machine one claim is minutes of
+            // resting, and until then every search wades through the vectors of deleted chunks.
+            if settled.upkeep_is_due() {
+                self.settle(&session, &mut settled, watermark);
+                since_save = 0;
             }
 
             let started = Instant::now();
@@ -294,8 +313,7 @@ impl Embedding {
             }
             since_save += embedded;
             if since_save >= SAVE_EVERY {
-                self.drop_dead_vectors(&session);
-                self.tidy(&session);
+                self.settle(&session, &mut settled, watermark);
                 since_save = 0;
             }
         }
@@ -408,17 +426,21 @@ impl Embedding {
         embedded
     }
 
-    /// The upkeep of the index once there is nothing left to embed.
+    /// The upkeep of the index: when there is nothing left to embed, and now and then before.
     ///
     /// Nothing left to compute does not mean everything is findable. The ANN index keys by chunk
     /// id while the vectors key by content, so a chunk whose text is already known — a copied
     /// file, an unchanged paragraph of an edited one, everything after `--rebuild-index` — never
     /// enters the embedding queue and has to be added here.
     fn settle(&self, session: &Session, settled: &mut Settled, watermark: Option<(i64, i64)>) {
-        let Some((_, newest)) = watermark else {
+        // Everything here can wait for the next start, and a shutdown cannot wait for it.
+        let Some((_, newest)) = watermark.filter(|_| !self.state.stop_requested()) else {
             return;
         };
-        // First, or the vectors of deleted chunks would be counted as drift below.
+        settled.kept_at = Some(Instant::now());
+        // A few hundred of them, and somebody is waiting to be reminded: every time.
+        self.reconcile_memory_index(session);
+        // Before the comparison, or the vectors of deleted chunks would be counted as drift.
         self.drop_dead_vectors(session);
 
         let due = settled
@@ -426,7 +448,6 @@ impl Embedding {
             .is_none_or(|at| at.elapsed() >= RECONCILE_EVERY);
         if due {
             self.reconcile_index(session);
-            self.reconcile_memory_index(session);
             settled.compared_at = Some(Instant::now());
         } else if newest > settled.seen_to {
             match self
@@ -443,14 +464,20 @@ impl Embedding {
                 }
             }
         }
+        if self.state.stop_requested() {
+            return;
+        }
         settled.seen_to = newest;
         self.tidy(session);
     }
 
     /// Save what changed, and fold it into the base file when there is enough of it.
-    fn tidy(&self, session: &Session) {
+    ///
+    /// True if that took a rebuild, which leaves nothing to add: it reads everything the store has.
+    fn tidy(&self, session: &Session) -> bool {
         let vectors = &session.loaded.vectors;
-        if vectors.mostly_hidden() {
+        let rebuild = vectors.wants_rebuilding();
+        if rebuild {
             self.rebuild_index(session);
         } else if vectors.wants_folding() {
             let started = Instant::now();
@@ -467,6 +494,7 @@ impl Embedding {
             release_free_memory();
         }
         self.save_index(session);
+        rebuild
     }
 
     /// Take the vectors of deleted chunks out of the index.
@@ -523,6 +551,9 @@ impl Embedding {
     /// not equal, which on a corpus of 1.6 million vectors was eleven minutes and gigabytes of
     /// heap for a single missing one (D137).
     fn reconcile_index(&self, session: &Session) {
+        if self.state.stop_requested() {
+            return;
+        }
         let vectors = &session.loaded.vectors;
         let expected = match self.store.indexable_vector_ids_after(session.reference(), 0) {
             Ok(ids) => ids,
@@ -546,7 +577,7 @@ impl Embedding {
         );
         // Past half, starting again is less work than repairing, and leaves a smaller file.
         let changes = drift.missing.len() + drift.orphans.len();
-        if drift.unaccounted > 0 || changes > expected.len() / 2 {
+        if drift.unaccounted > 0 || changes > expected.len() / 2 || vectors.wants_rebuilding() {
             self.rebuild_index(session);
             return;
         }
@@ -575,8 +606,8 @@ impl Embedding {
                 tracing::warn!(error = %e, "could not add stored vectors to the index");
                 return;
             }
-            if session.loaded.vectors.wants_folding() {
-                self.tidy(session);
+            if session.loaded.vectors.wants_folding() && self.tidy(session) {
+                return;
             }
         }
     }
@@ -593,14 +624,14 @@ impl Embedding {
         };
         tracing::info!(expected, "rebuilding the vector index from the store");
         let result = session.loaded.vectors.rebuild(expected, |sink| {
-            let mut outcome = Ok(());
             self.store
                 .for_each_indexable_vector(session.reference(), |chunk, vector| {
-                    if outcome.is_ok() {
-                        outcome = sink(chunk, vector);
+                    if self.state.stop_requested() {
+                        return Err(StoreError::corrupt("the daemon is stopping"));
                     }
+                    sink(chunk, vector)
                 })?;
-            outcome
+            Ok(())
         });
         match result {
             Ok(vectors) => tracing::info!(
@@ -608,6 +639,9 @@ impl Embedding {
                 took_ms = started.elapsed().as_millis() as u64,
                 "vector index rebuilt without the model"
             ),
+            Err(_) if self.state.stop_requested() => {
+                tracing::info!("vector index rebuild abandoned; the next start does it");
+            }
             Err(e) => tracing::warn!(error = %e, "could not rebuild the vector index"),
         }
         release_free_memory();
@@ -721,14 +755,9 @@ impl Embedding {
             "rebuilding the memory vector index from the store"
         );
         let result = session.loaded.memory_vectors.rebuild(expected, |sink| {
-            let mut outcome = Ok(());
             self.store
-                .for_each_indexable_memory_vector(session.reference(), |chunk, vector| {
-                    if outcome.is_ok() {
-                        outcome = sink(chunk, vector);
-                    }
-                })?;
-            outcome
+                .for_each_indexable_memory_vector(session.reference(), sink)?;
+            Ok(())
         });
         match result {
             Ok(vectors) => tracing::info!(vectors, "memory vector index rebuilt"),
@@ -1396,6 +1425,26 @@ mod tests {
         state.stop();
         running.join().unwrap();
         assert!(store.dead_chunks(10).unwrap().is_empty(), "the note was never worked off");
+    }
+
+    #[test]
+    fn a_shutdown_does_not_wait_for_a_rebuild() {
+        let harness = Harness::new();
+        for i in 0..5 {
+            harness.add(&format!("datei{i}.txt"), &format!("Inhalt Nummer {i}\n"));
+        }
+        harness.drain();
+        harness.vectors().save().unwrap();
+        let stage = harness.stage();
+        let session = stage.session().unwrap();
+        harness.vectors().remove(ChunkId(1)).unwrap();
+
+        harness.state.stop();
+        stage.rebuild_index(&session);
+        assert_eq!(harness.vectors().len(), 4, "the rebuild went through");
+        let mut settled = Settled::default();
+        settle(&harness, &mut settled);
+        assert_eq!(harness.vectors().len(), 4, "the upkeep ran");
     }
 
     #[test]

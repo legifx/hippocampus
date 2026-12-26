@@ -49,6 +49,18 @@ use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 /// few hundred inserts.
 const MIN_CAPACITY: usize = 1024;
 
+/// How many candidates a search keeps while it walks the graph.
+///
+/// The library's default is 64, which in practice meant the number of hits asked for, 200. Against
+/// an exact search over 779 100 real vectors and 30 questions that found 80 % of the ten best, and
+/// a file that was the best answer could be missing altogether. 1024 finds 95 % and still missed one
+/// of the 30 best answers; this finds 98 % and all 30, in 4.6 ms instead of 0.7, of a budget of 40
+/// (D137).
+const SEARCH_DEPTH: usize = 2048;
+
+/// The share of holes in the base file, as a divisor, past which it is rebuilt.
+const HOLES_SHARE: usize = 3;
+
 /// Changes the delta may hold before it is folded into the base, however small the base is.
 /// About 40 MB of heap at 384 dimensions.
 const FOLD_AT: usize = 32_768;
@@ -371,11 +383,14 @@ impl VectorIndex {
         layers.delta_keys.len() + layers.hidden.len() > FOLD_AT.max(layers.base.size() / FOLD_SHARE)
     }
 
-    /// Whether most of the base is no longer valid. A fold would keep the holes in the file; only
-    /// [`Self::rebuild`] makes it smaller.
-    pub fn mostly_hidden(&self) -> bool {
+    /// Whether a third of the base file is room for vectors that are gone. A fold keeps those holes,
+    /// and loads them to the heap to do so; only [`Self::rebuild`] makes the file smaller.
+    pub fn wants_rebuilding(&self) -> bool {
         let layers = self.layers.read().unwrap();
-        layers.hidden.len() > layers.base.size() / 2
+        // The capacity of a mapped index is the slots in its file, taken or not.
+        let slots = layers.base.capacity();
+        let taken = layers.base.size() - layers.hidden.len();
+        layers.mapped && slots - taken.min(slots) > slots / HOLES_SHARE
     }
 
     /// Merge the delta into a new base file and map that.
@@ -658,12 +673,10 @@ fn new_index(dim: usize) -> Result<Index> {
         dimensions: dim,
         metric: MetricKind::Cos,
         quantization: ScalarKind::F16,
-        // Zero means "use the library's default", which is tuned for the recall/latency balance
-        // this index wants. Choosing our own numbers without a goldset to measure against would
-        // be superstition.
+        // Zero means "use the library's default".
         connectivity: 0,
         expansion_add: 0,
-        expansion_search: 0,
+        expansion_search: SEARCH_DEPTH,
         multi: false,
     };
     Index::new(&options).map_err(vector_error)
@@ -686,6 +699,53 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let index = VectorIndex::open(&tmp.path().join("vectors.usearch"), 4).unwrap();
         (tmp, index)
+    }
+
+    #[test]
+    fn holes_left_by_earlier_folds_are_counted() {
+        // A fold forgets which keys it dropped, and the file keeps their room.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.usearch");
+        let index = VectorIndex::open(&path, 4).unwrap();
+        let vector = |i: i64| [1.0, i as f32, 0.5, 0.1];
+        for i in 1..=1000 {
+            index.add(ChunkId(i), &vector(i)).unwrap();
+        }
+        index.fold().unwrap();
+        for i in 1..=200 {
+            index.remove(ChunkId(i)).unwrap();
+        }
+        index.fold().unwrap();
+        assert!(!index.wants_rebuilding(), "a fifth is not worth it");
+        for i in 201..=400 {
+            index.remove(ChunkId(i)).unwrap();
+        }
+        assert!(index.wants_rebuilding(), "the first two hundred were forgotten");
+        index.fold().unwrap();
+        drop(index);
+
+        let index = VectorIndex::open(&path, 4).unwrap();
+        assert!(index.wants_rebuilding(), "forgotten by the restart");
+        let before = std::fs::metadata(&path).unwrap().len();
+        index
+            .rebuild(600, |sink| (401..=1000).try_for_each(|i| sink(ChunkId(i), &vector(i))))
+            .unwrap();
+        assert!(!index.wants_rebuilding());
+        assert!(std::fs::metadata(&path).unwrap().len() < before * 2 / 3);
+    }
+
+    #[test]
+    fn both_layers_search_at_the_measured_depth() {
+        // `view` reads the file's own header, and a depth lost there would only show as worse
+        // answers.
+        let dir = tempfile::tempdir().unwrap();
+        let index = VectorIndex::open(&dir.path().join("v.usearch"), 4).unwrap();
+        index.add(ChunkId(1), &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        index.fold().unwrap();
+        assert!(index.is_mapped());
+        let layers = index.layers.read().unwrap();
+        assert_eq!(layers.base.expansion_search(), SEARCH_DEPTH);
+        assert_eq!(layers.delta.expansion_search(), SEARCH_DEPTH);
     }
 
     #[test]
